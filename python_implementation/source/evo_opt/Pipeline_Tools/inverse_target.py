@@ -23,6 +23,7 @@ EXTRACT_SCRIPT = "extract.sh"
 
 TOTAL_CORES    = 6       # max MOLCAS jobs run concurrently
 CBS_MIN_POINTS = 3       # smallest tail window used when gauging the E_inf band
+NOISE_FLOOR    = None    # Eh, weights the CBS fit (see cbs_engine._cbs_fit). None: plain fit
 
 # ═══ END USER CONFIGURATION ═══════════════════════════════════════════════════
 
@@ -37,5 +38,6 @@ cfg = Inverse_Target_Config(
     extract_script = EXTRACT_SCRIPT,
     total_cores    = TOTAL_CORES,
     cbs_min_points = CBS_MIN_POINTS,
+    noise_floor    = NOISE_FLOOR,
 )
 run_inverse_target(cfg)

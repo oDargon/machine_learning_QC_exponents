@@ -2,11 +2,12 @@ import csv
 from pathlib import Path
 from dataclasses import dataclass, field
 
-from numpy import array, float64
+from numpy import array, float64, isfinite, log
 
 from ..common import L_LABELS, CHEMICAL_ACCURACY
 from ..exponent_handler import Exponent_Set
 from ..tempering import from_registry
+from ..cma_shell_opt import shell_overlap_min_eig
 from ..cbs_engine import _cbs_fit, _cbs_target_n, _cbs_predict, _extrapolate_start
 
 
@@ -25,6 +26,10 @@ class Target_Config:
     })
     default_tolerance: float = CHEMICAL_ACCURACY
     cbs_min_points:    int   = 3        # smallest tail window used when gauging the E_inf band
+    # floor (Eh) that weights the CBS fit (see cbs_engine._cbs_fit). None: each shell's own tolerance, so the
+    # curve is judged on the scale N is chosen at (a 1 uEh floor fits the mEh region poorly and picked
+    # one function too few in 11/129 shells at chemical accuracy). A number overrides it for every shell
+    noise_floor: float | None = None
 
     # also report an OPTIMISTIC basis size: relax every shell's tolerance by this factor
     # (e.g. 1e-4 -> 1.5e-4) and report the (smaller) N it implies.
@@ -36,6 +41,53 @@ class Target_Config:
     # if optimistic above is on. The atom / generator / M are read from the CSV #META header.
     generate_expo: bool = True
     n_fit_points:  int  = 4       # optima nearest the target N used for the param extrapolation
+    # exponents at an unsampled N: "geom" (can blow up below the sampled range) or "sr" (Schmidt–Ruedenberg)
+    start_extrapolation: str = "sr"
+
+    # warn ([UNPHYSICAL] in the log) when a start shell leaves what the sweep explored by more than
+    # start_check_margin exponent spacings (the shell's mean swept ln beta), or is linearly dependent
+    start_check_margin: float = 2.5
+    lin_dep_tol:        float = 1e-8
+
+
+def check_start_shell(l, exps, pts, margin, lin_dep_tol):
+    # the sweep's optima define where this shell's functions live; the unit is one exponent spacing,
+    # roughly one function added or removed at an end. The tight end may grow by one spacing per
+    # function beyond the largest swept N. The diffuse end barely moves with N, but a lone function
+    # (N <= 2) has no diffuse end to speak of, so that check is skipped there.
+    problems = []
+    for x in exps:
+        if not (isfinite(x) and x > 0):
+            return [f"non-finite or non-positive exponent {x}"]
+    N = len(exps)
+    if N >= 2:
+        eig = shell_overlap_min_eig(list(exps), l)
+        if eig < lin_dep_tol:
+            problems.append(f"linearly dependent (overlap min eigenvalue {eig:.1e} < {lin_dep_tol:g})")
+
+    amin = [min(p[2], p[2] + p[3]) for p in pts]
+    amax = [max(p[2], p[2] + p[3]) for p in pts]
+    lnb  = [abs(p[3]) / (p[0] - 1) for p in pts if p[0] >= 2]
+    if not lnb:
+        return problems
+    unit  = sum(lnb) / len(lnb)
+    x_min = float(log(min(exps)))
+    x_max = float(log(max(exps)))
+    extra = max(0, N - max(p[0] for p in pts))
+
+    tight = (x_max - max(amax)) / unit
+    if tight > margin + extra:
+        problems.append(f"tightest exponent {tight:.1f} spacings beyond the sweep's tightest "
+                        f"(allowed {margin:g} + {extra} for N above the swept range)")
+    diffuse = (min(amin) - x_min) / unit
+    if diffuse > margin:
+        problems.append(f"most diffuse exponent {diffuse:.1f} spacings beyond the sweep's most diffuse (allowed {margin:g})")
+    if N > 2:
+        off = max(0.0, x_min - max(amin), min(amin) - x_min) / unit
+        if off > margin:
+            problems.append(f"diffuse end {off:.1f} spacings away from the sweep's diffuse ends "
+                            f"(ln alpha_min {x_min:.2f} vs {min(amin):.2f}..{max(amin):.2f}; allowed {margin:g})")
+    return problems
 
 
 def read_results(path):
@@ -107,6 +159,8 @@ def run_target(cfg: Target_Config) -> Path | None:
     GENERATOR = meta.get("generator", "polynomial")
     if M_PARAMS != 2:
         raise SystemExit(f"{RESULTS_CSV} has M={M_PARAMS}; target supports only M=2 (the sweep CSV stores a0, a1 only)")
+    if cfg.noise_floor is not None and cfg.noise_floor <= 0.0:
+        raise SystemExit(f"noise_floor must be > 0, got {cfg.noise_floor}")
 
     lines = []
     def out(s=""):
@@ -117,6 +171,10 @@ def run_target(cfg: Target_Config) -> Path | None:
     out("CBS minimal-N report")
     out(f"source: {RESULTS_CSV}")
     out(f"meta:   atom={ATOM}  generator={GENERATOR}  M={M_PARAMS}")
+    if cfg.noise_floor is None:
+        out("fit:    weighted, floor = each shell's tolerance")
+    else:
+        out(f"fit:    weighted, floor = {cfg.noise_floor:.1e} Eh (set by hand)")
     if cfg.optimistic:
         out(f"optimistic column: tolerance relaxed x{cfg.optimistic_factor}")
     out("=" * 72)
@@ -146,14 +204,22 @@ def run_target(cfg: Target_Config) -> Path | None:
             incomplete = True
             continue
 
-        e_inf, A, b, r2 = _cbs_fit(ns, es)
-        e_infs  = [_cbs_fit(ns[start:], es[start:])[0] for start in range(0, len(ns) - cfg.cbs_min_points + 1)]
+        floor   = dE if cfg.noise_floor is None else cfg.noise_floor
+        e_inf, A, b, r2 = _cbs_fit(ns, es, floor)
+        e_infs  = [_cbs_fit(ns[start:], es[start:], floor)[0] for start in range(0, len(ns) - cfg.cbs_min_points + 1)]
         band_lo = (min(e_infs) - e_inf) * 1e6   # how far below the estimate the tail windows reach
         band_hi = (max(e_infs) - e_inf) * 1e6   # ...and above
 
         out(f"shell {s} ({lbl}):  E_inf = {e_inf:.8f} Eh   [tail-window band {band_lo:+.1f}..{band_hi:+.1f} uEh]"
             f"   b = {b:.3f}   r2 = {r2:.5f}")
         out(f"   sampled N: {ns[0]}..{ns[-1]} ({len(ns)} pts)   target: within {dE:.1e} Eh of the limit")
+        for i in range(len(ns) - 1):
+            if es[i + 1] - es[i] > floor:
+                out(f"   [WARNING] energy rises by {(es[i + 1] - es[i]) * 1e6:.2f} uEh from N={ns[i]} to N={ns[i + 1]} "
+                    f"(more than the fit floor): suspect sweep point, the fit can't follow it")
+        if e_inf - min(es) > floor:
+            out(f"   [WARNING] E_inf lies {(e_inf - min(es)) * 1e6:.2f} uEh above the lowest measured energy "
+                f"(N={ns[es.index(min(es))]}, more than the fit floor): the fit is not trustworthy for this shell")
 
         n_needed, source, e_at = minimal_n(pts, e_inf, A, b, dE)
         if n_needed is None:
@@ -213,18 +279,30 @@ def run_target(cfg: Target_Config) -> Path | None:
             if N in sampled:
                 params = array(sampled[N], dtype=float64)                     # exact optimized params
             else:
-                params = _extrapolate_start([(p[0], p[2], p[3]) for p in pts], N, cfg.n_fit_points)
+                params = _extrapolate_start([(p[0], p[2], p[3]) for p in pts], N, cfg.n_fit_points,
+                                            method=cfg.start_extrapolation)
             exp_list.append(from_registry(GENERATOR, m=M_PARAMS, n=N).decode(params, N))
         es   = Exponent_Set(atom_name=ATOM, exponents=exp_list)
         path = es.save(RESULTS_CSV.parent, filename, overwrite=True)
         out(f"  saved {path}")
+        n_flagged = 0
+        for i in range(len(present)):
+            l        = present[i]
+            problems = check_start_shell(l, exp_list[i], shells[l]["pts"], cfg.start_check_margin, cfg.lin_dep_tol)
+            for p in problems:
+                out(f"    [UNPHYSICAL] {filename} shell {l} ({L_LABELS[l]}, N={len(exp_list[i])}): {p}")
+            n_flagged += 1 if problems else 0
+        if n_flagged:
+            out(f"  [UNPHYSICAL] {filename}: {n_flagged} shell(s) flagged above; check this start before optimising")
+        else:
+            out(f"  start check: every shell of {filename} lies within what the sweep explored")
         return path
 
     start_expo     = None
     start_expo_opt = None
     if cfg.generate_expo:
         out("")
-        out("starting .expo (extrapolated exponents at each shell's minimal N):")
+        out(f"starting .expo (extrapolated exponents at each shell's minimal N, method {cfg.start_extrapolation}):")
         start_expo = write_expo(target_ns, f"{ATOM}_cbs_start.expo")
         if cfg.optimistic:
             start_expo_opt = write_expo(target_ns_opt, f"{ATOM}_cbs_start_opt.expo")

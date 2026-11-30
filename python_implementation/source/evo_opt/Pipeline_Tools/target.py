@@ -34,6 +34,7 @@ OPTIMISTIC_FACTOR = 1.5
 # header the sweep wrote — no need to restate them here.
 GENERATE_EXPO = True
 N_FIT_POINTS  = 4       # optima nearest the target N used for the param extrapolation
+NOISE_FLOOR   = None    # Eh, weights the CBS fit. None: each shell's tolerance; a number overrides it
 
 # ═══ END USER CONFIGURATION ═══════════════════════════════════════════════════
 
@@ -46,5 +47,6 @@ cfg = Target_Config(
     optimistic_factor = OPTIMISTIC_FACTOR,
     generate_expo     = GENERATE_EXPO,
     n_fit_points      = N_FIT_POINTS,
+    noise_floor       = NOISE_FLOOR,
 )
 run_target(cfg)

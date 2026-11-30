@@ -48,11 +48,16 @@ TOTAL_THREADS         = 6        # core budget: run TOTAL_THREADS // THREADS_PER
 THREADS_PER_SHELL     = 3
 USE_EXTRAPOLATION     = True
 N_FIT_POINTS          = 4
+SWEEP_START_EXTRAP    = "sr"     # sweep warm starts, both directions: "geom" or "sr" (Schmidt–Ruedenberg)
 SEED                  = None     # int -> every CMA uses it; None -> random
 MAX_CONSECUTIVE_FAILS = 3        # more than this many failed points in a row ends that shell
 N1_GUESS_SPAN         = 3.0      # a shell starting at N=1: guessed ln(alpha_max/alpha_min) for its next N
 WALL_SEARCH           = True     # multi-ravine safety on the first N (see Sweep_Config.wall_search); on in the Li/B/P tests
 WALL_CONFIRM          = 1.0      # spacings the energy must keep rising for to count as the wall
+SWEEP_AUTO            = False    # automatic N choice per shell (see Sweep_Config.auto); ignores N_INCREASES, N_STEP, USE_EXTRAPOLATION
+SWEEP_AUTO_MAX_POINTS = 6        # per shell, probe included
+SWEEP_AUTO_FLOOR      = 1e-6     # Eh; a drop at or below this counts as converged
+SWEEP_AUTO_MAX_JUMP   = 3        # largest step in N
 
 
 
@@ -69,6 +74,7 @@ CBS_MIN_POINTS    = 3
 OPTIMISTIC        = True
 OPTIMISTIC_FACTOR = 1.5
 TARGET_N_FIT      = 4         # optima nearest the target N used for the param extrapolation
+TARGET_NOISE      = None      # Eh, weights the CBS fit. None: each shell's tolerance; a number overrides it
 
 
 
@@ -180,12 +186,17 @@ else:
         threads_per_shell     = THREADS_PER_SHELL,
         use_extrapolation     = USE_EXTRAPOLATION,
         n_fit_points          = N_FIT_POINTS,
+        start_extrapolation   = SWEEP_START_EXTRAP,
         seed                  = SEED,
         max_consecutive_fails = MAX_CONSECUTIVE_FAILS,
         n1_guess_span         = N1_GUESS_SPAN,
         wall_search           = WALL_SEARCH,
         wall_confirm          = WALL_CONFIRM,
         lin_dep_tol           = LIN_DEP_TOL,
+        auto                  = SWEEP_AUTO,
+        auto_max_points       = SWEEP_AUTO_MAX_POINTS,
+        auto_noise_floor      = SWEEP_AUTO_FLOOR,
+        auto_max_jump         = SWEEP_AUTO_MAX_JUMP,
     )
     print("\n########## STAGE 1/3 : SWEEP ##########\n")
     csv_path, e_initial = run_sweep(sweep_cfg)
@@ -200,6 +211,7 @@ target_cfg = Target_Config(
     optimistic_factor = OPTIMISTIC_FACTOR,
     generate_expo     = True,
     n_fit_points      = TARGET_N_FIT,
+    noise_floor       = TARGET_NOISE,
 )
 print("\n########## STAGE 2/3 : TARGET ##########\n")
 start_expo = run_target(target_cfg)

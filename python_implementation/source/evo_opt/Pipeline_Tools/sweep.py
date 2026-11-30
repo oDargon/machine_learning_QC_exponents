@@ -34,8 +34,9 @@ STOP_TOL        = 1e-6     # that threshold (Eh); floored by the QC code's print
 TOTAL_THREADS     = 6
 THREADS_PER_SHELL = 3
 
-USE_EXTRAPOLATION = True
-N_FIT_POINTS      = 4         # optima nearest the query used for the local extrapolation
+USE_EXTRAPOLATION   = True
+N_FIT_POINTS        = 4       # optima nearest the query used for the local extrapolation
+START_EXTRAPOLATION = "sr"    # warm starts, both directions: "geom" or "sr" (Schmidt–Ruedenberg). See Sweep_Config
 
 # CMA-ES seed handed to every CMA run unchanged. int -> all runs use it; None -> random.
 SEED = None
@@ -57,6 +58,14 @@ WALL_CONFIRM = 1.0
 # a point whose swept shell has an overlap min eigenvalue below this skips MOLCAS and is
 # recorded as 2e6 (linearly dependent). 0 disables. See Sweep_Config.lin_dep_tol
 LIN_DEP_TOL = 1e-8
+
+# automatic mode: per shell, probe N_start-2, N_start, N_start+2, then the fitted E(N) decides each next N
+# (up while the last drop is above AUTO_NOISE_FLOOR, else down, else stop). N_INCREASES, N_STEP and
+# USE_EXTRAPOLATION are ignored. See Sweep_Config.auto
+AUTO             = False
+AUTO_MAX_POINTS  = 6        # per shell, probe included
+AUTO_NOISE_FLOOR = 1e-6     # Eh; a drop at or below this counts as converged
+AUTO_MAX_JUMP    = 3        # largest step in N
 
 # ═══ END USER CONFIGURATION ═══════════════════════════════════════════════════
 
@@ -82,11 +91,16 @@ cfg = Sweep_Config(
     threads_per_shell     = THREADS_PER_SHELL,
     use_extrapolation     = USE_EXTRAPOLATION,
     n_fit_points          = N_FIT_POINTS,
+    start_extrapolation   = START_EXTRAPOLATION,
     seed                  = SEED,
     max_consecutive_fails = MAX_CONSECUTIVE_FAILS,
     n1_guess_span         = N1_GUESS_SPAN,
     wall_search           = WALL_SEARCH,
     wall_confirm          = WALL_CONFIRM,
     lin_dep_tol           = LIN_DEP_TOL,
+    auto                  = AUTO,
+    auto_max_points       = AUTO_MAX_POINTS,
+    auto_noise_floor      = AUTO_NOISE_FLOOR,
+    auto_max_jump         = AUTO_MAX_JUMP,
 )
 run_sweep(cfg)

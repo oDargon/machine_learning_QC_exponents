@@ -27,6 +27,7 @@ class Inverse_Target_Config:
 
     total_cores:   int = 1        # max MOLCAS jobs run concurrently
     cbs_min_points: int = 3        # smallest tail window used when gauging the E_inf band
+    noise_floor: float | None = None   # Eh, weights the CBS fit (see cbs_engine._cbs_fit). None: plain fit
 
 
 def equivalent_n(e, e_inf, A, b):
@@ -120,8 +121,8 @@ def run_inverse_target(cfg: Inverse_Target_Config) -> Path:
             continue
         ns              = [pts[i][0] for i in range(len(pts))]
         es              = [pts[i][1] for i in range(len(pts))]
-        e_inf, A, b, r2 = _cbs_fit(ns, es)
-        e_infs          = [_cbs_fit(ns[k:], es[k:])[0] for k in range(0, len(ns) - cfg.cbs_min_points + 1)]
+        e_inf, A, b, r2 = _cbs_fit(ns, es, cfg.noise_floor)
+        e_infs          = [_cbs_fit(ns[k:], es[k:], cfg.noise_floor)[0] for k in range(0, len(ns) - cfg.cbs_min_points + 1)]
         fits[s] = {
             "l":       shells[s]["l"] or (L_LABELS[s] if s < len(L_LABELS) else str(s)),
             "ns":      ns,

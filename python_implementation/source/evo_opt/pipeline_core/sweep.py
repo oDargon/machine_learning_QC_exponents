@@ -4,7 +4,7 @@ import traceback
 from pathlib import Path
 from dataclasses import dataclass, field
 from threading import Thread, Semaphore, Lock
-from numpy import array, float64, savez, log, ceil
+from numpy import array, float64, savez, log, ceil, sqrt
 
 from ..exponent_handler import Exponent_Set
 from ..objectives import Ground_Energy_Objective
@@ -13,7 +13,7 @@ from ..common import Executor_Type, L_LABELS
 from ..cma_opt_2 import evaluate_initial
 from ..tempering import from_registry
 from ..cma_shell_opt import Shell_Optimization, shell_overlap_min_eig, LIN_DEP_ENERGY
-from ..cbs_engine import _extrapolate_start   # N-aware geom extrapolation (handles N gaps)
+from ..cbs_engine import _extrapolate_start, _cbs_fit
 
 
 @dataclass
@@ -54,6 +54,9 @@ class Sweep_Config:
 
     use_extrapolation: bool = True
     n_fit_points:      int  = 4       # optima nearest the query used for the local extrapolation
+    # warm-start extrapolation, in both directions and both modes: "geom" (validated upward, can blow up
+    # below the data, which only the auto mode asks for) or "sr" (Schmidt–Ruedenberg, see cbs_engine)
+    start_extrapolation: str = "sr"
 
     # CMA-ES seed handed to every CMA run unchanged. int -> all runs use it; None -> random.
     seed: int | None = None
@@ -81,11 +84,28 @@ class Sweep_Config:
     # B p's spurious lows had 1.4e-9 and 3.2e-9; the closest real optimum on Li/B/P has 1e-5. 0 disables.
     lin_dep_tol: float = 1e-8
 
+    # automatic mode: n_increases, n_step and use_extrapolation are ignored. Per shell, probe N_ref-2,
+    # N_ref, N_ref+2 (N_ref = the shell's size in expo_file; 1, 2, 4 if N_ref=2; 1, 3, 5 if N_ref=1).
+    # After every point, refit E(N) = E_inf + A·exp(-b·sqrt(N)) and go up while the last measured drop
+    # is above auto_noise_floor, stepping so that the fit reaches the floor with the points left; else
+    # go down at the spacing of the two lowest points; else stop. No step exceeds auto_max_jump in N.
+    # 1e-6 floor: two sigma-0.1 optima at the same N differ by <= 0.47 uEh (90%, Li/B/P search tests,
+    # 2026-11-20), and one optimum sits <= 0.43 uEh above the fine-scan minimum.
+    auto:             bool  = False
+    auto_max_points:  int   = 6
+    auto_noise_floor: float = 1e-6
+    auto_max_jump:    int   = 3
+
 
 def run_sweep(cfg: Sweep_Config) -> tuple[Path, float | None]:
     if cfg.m_params != 2:
         raise ValueError(f"m_params={cfg.m_params}: the sweep supports only 2 (its start extrapolation, "
                          f"wall search and CSV columns are 2-parameter)")
+    if cfg.start_extrapolation not in ("geom", "sr"):
+        raise ValueError(f"start_extrapolation={cfg.start_extrapolation!r}: use 'geom' or 'sr'")
+    if cfg.auto and (cfg.auto_max_points < 3 or cfg.auto_max_jump < 1 or cfg.auto_noise_floor <= 0):
+        raise ValueError(f"auto mode needs auto_max_points >= 3 (the probe), auto_max_jump >= 1 and "
+                         f"auto_noise_floor > 0; got {cfg.auto_max_points}, {cfg.auto_max_jump}, {cfg.auto_noise_floor}")
     SUBMIT_DIR = Path(cfg.submit_dir).resolve()
     WORK_DIR   = (Path(cfg.work_dir) / "sweep").resolve()
 
@@ -251,9 +271,11 @@ def run_sweep(cfg: Sweep_Config) -> tuple[Path, float | None]:
 
     # machine-readable provenance line, first row of every CSV. cbs_target reads it
     # so the atom / generator / M need not be restated by hand downstream.
+    grid = (f"mode=auto auto_max_points={cfg.auto_max_points} auto_noise_floor={cfg.auto_noise_floor} "
+            f"auto_max_jump={cfg.auto_max_jump}") if cfg.auto else f"n_step={cfg.n_step}"
     META = (f"#META atom={exp.atom_name} generator={cfg.generator} M={cfg.m_params} "
-            f"n_step={cfg.n_step} use_contraction={cfg.use_contraction} "
-            f"sigma={cfg.sigma}")
+            f"{grid} use_contraction={cfg.use_contraction} "
+            f"sigma={cfg.sigma} start_extrapolation={cfg.start_extrapolation} stop_tol={cfg.stop_tol}")
 
     # live CSV: flushed per point in completion order (crash-safe). The ordered CSV
     # (sorted by shell, N) is written from the collected rows once everything finishes.
@@ -264,6 +286,62 @@ def run_sweep(cfg: Sweep_Config) -> tuple[Path, float | None]:
     live_w.writerow(HEADER)
     live_f.flush()
     all_rows  = []
+
+    def run_point(shell, N, center, src, do_wall):
+        lbl   = L_LABELS[shell]
+        codec = from_registry(cfg.generator, m=cfg.m_params, n=N)
+        seed  = cfg.seed   # every CMA gets the exact same seed (None -> CMA picks random)
+        with _sem:   # hold a core slot only for the actual CMA run
+            e_best, best, gens, history, e_start = cma_converge(shell, codec, N, center, seed, cfg.threads_per_shell)
+
+        if do_wall and N >= 2 and e_best < 1e6:
+            with _sem:
+                w_start, note                 = wall_seek(shell, codec, N, best, e_best, cfg.threads_per_shell)
+                e_w, best_w, gens_w, hist_w, _ = cma_converge(shell, codec, N, w_start, seed, cfg.threads_per_shell)
+            keep = e_w < e_best
+            print(f"  [WALL] shell {shell} ({lbl}) N={N}: {note}\n"
+                  f"         CMA from start {e_best:.10f} at ({best[0]:+.3f},{best[1]:+.3f}) | "
+                  f"CMA from wall {e_w:.10f} at ({best_w[0]:+.3f},{best_w[1]:+.3f})  "
+                  f"({(e_w - e_best) * 1e6:+.1f} uEh) -> keeping {'wall' if keep else 'start'}", flush=True)
+            if keep:
+                e_best, best, gens, history = e_w, best_w, gens_w, hist_w
+                center, src                 = w_start, "wall"
+
+        row = [shell, lbl, N, f"{e_best:.10f}", f"{best[0]:.10e}", f"{best[1]:.10e}",
+               f"{center[0]:.10e}", f"{center[1]:.10e}", src, gens]
+        with _csv_lock:
+            live_w.writerow(row)
+            live_f.flush()
+            all_rows.append(row)
+
+        # trajectory .npz dump disabled for now — uncomment to restore per-(shell, N) trajectories
+        # if history:
+        #     savez(
+        #         RESULTS_DIR / f"traj_shell{shell}_N{N:02d}.npz",
+        #         shell=shell, l=lbl, N=N, e_start=e_start, e_final=e_best, best_params=best,
+        #         start_params=array(center, dtype=float64), start_source=src,
+        #         gen                 = array([h["gen"]                 for h in history]),
+        #         mean                = array([h["mean"]                for h in history]),
+        #         sigma               = array([h["sigma"]               for h in history]),
+        #         cov                 = array([h["cov"]                 for h in history]),
+        #         best_energy         = array([h["best_energy"]         for h in history]),
+        #         best_energy_overall = array([h["best_energy_overall"] for h in history]),
+        #     )
+
+        print(f"  shell {shell} ({lbl}) N={N:3d} [{src:>6}]: E_cma={e_best:.10f} "
+              f"at ({best[0]:+.3f},{best[1]:+.3f})  ({gens} gens)", flush=True)
+        return e_best, best
+
+    def report_failure(shell, N, e_best, n_failed):
+        lbl = L_LABELS[shell]
+        why = "linearly dependent, 2e6 sentinel" if e_best >= LIN_DEP_ENERGY else "1e6 sentinel"
+        print(f"  [WARNING] shell {shell} ({lbl}) N={N}: failed ({why}), "
+              f"{n_failed} in a row — left out of the extrapolation", flush=True)
+        if n_failed > cfg.max_consecutive_fails:
+            print(f"  [WARNING] shell {shell} ({lbl}): more than {cfg.max_consecutive_fails} "
+                  f"consecutive failures — ending this shell at N={N}", flush=True)
+            return True
+        return False
 
     def shell_worker(shell):
         lbl      = L_LABELS[shell]
@@ -285,7 +363,8 @@ def run_sweep(cfg: Sweep_Config) -> tuple[Path, float | None]:
             if opt_hist and opt_hist[-1][0] == 1:
                 center, src = array([opt_hist[-1][1] + cfg.n1_guess_span / 2, -cfg.n1_guess_span], dtype=float64), "guess"
             elif cfg.use_extrapolation and len(usable) >= 3:
-                center, src = _extrapolate_start(opt_hist, N, cfg.n_fit_points), "geom"
+                center = _extrapolate_start(opt_hist, N, cfg.n_fit_points, method=cfg.start_extrapolation)
+                src    = cfg.start_extrapolation
             elif usable:
                 # same most diffuse exponent and neighbour ratio as the last optimum
                 center, src = _extrapolate_start([usable[-1]], N), "hold"
@@ -296,63 +375,118 @@ def run_sweep(cfg: Sweep_Config) -> tuple[Path, float | None]:
             else:
                 center, src = array(codec.encode(base.exponents[shell]), dtype=float64), "encode"
 
-            seed = cfg.seed   # every CMA gets the exact same seed (None -> CMA picks random)
-            with _sem:   # hold a core slot only for the actual CMA run
-                e_best, best, gens, history, e_start = cma_converge(shell, codec, N, center, seed, cfg.threads_per_shell)
-
-            if cfg.wall_search and N == wall_n and N >= 2 and e_best < 1e6:
-                with _sem:
-                    w_start, note                 = wall_seek(shell, codec, N, best, e_best, cfg.threads_per_shell)
-                    e_w, best_w, gens_w, hist_w, _ = cma_converge(shell, codec, N, w_start, seed, cfg.threads_per_shell)
-                keep = e_w < e_best
-                print(f"  [WALL] shell {shell} ({lbl}) N={N}: {note}\n"
-                      f"         CMA from start {e_best:.10f} at ({best[0]:+.3f},{best[1]:+.3f}) | "
-                      f"CMA from wall {e_w:.10f} at ({best_w[0]:+.3f},{best_w[1]:+.3f})  "
-                      f"({(e_w - e_best) * 1e6:+.1f} uEh) -> keeping {'wall' if keep else 'start'}", flush=True)
-                if keep:
-                    e_best, best, gens, history = e_w, best_w, gens_w, hist_w
-                    center, src                 = w_start, "wall"
-
-            row = [shell, lbl, N, f"{e_best:.10f}", f"{best[0]:.10e}", f"{best[1]:.10e}",
-                   f"{center[0]:.10e}", f"{center[1]:.10e}", src, gens]
-            with _csv_lock:
-                live_w.writerow(row)
-                live_f.flush()
-                all_rows.append(row)
-
-            # trajectory .npz dump disabled for now — uncomment to restore per-(shell, N) trajectories
-            # if history:
-            #     savez(
-            #         RESULTS_DIR / f"traj_shell{shell}_N{N:02d}.npz",
-            #         shell=shell, l=lbl, N=N, e_start=e_start, e_final=e_best, best_params=best,
-            #         start_params=array(center, dtype=float64), start_source=src,
-            #         gen                 = array([h["gen"]                 for h in history]),
-            #         mean                = array([h["mean"]                for h in history]),
-            #         sigma               = array([h["sigma"]               for h in history]),
-            #         cov                 = array([h["cov"]                 for h in history]),
-            #         best_energy         = array([h["best_energy"]         for h in history]),
-            #         best_energy_overall = array([h["best_energy_overall"] for h in history]),
-            #     )
-
-            print(f"  shell {shell} ({lbl}) N={N:3d} [{src:>6}]: E_cma={e_best:.10f} "
-                  f"at ({best[0]:+.3f},{best[1]:+.3f})  ({gens} gens)", flush=True)
+            e_best, best = run_point(shell, N, center, src, cfg.wall_search and N == wall_n)
 
             if e_best >= 1e6:
                 n_failed += 1
-                why = "linearly dependent, 2e6 sentinel" if e_best >= LIN_DEP_ENERGY else "1e6 sentinel"
-                print(f"  [WARNING] shell {shell} ({lbl}) N={N}: failed ({why}), "
-                      f"{n_failed} in a row — left out of the extrapolation", flush=True)
-                if n_failed > cfg.max_consecutive_fails:
-                    print(f"  [WARNING] shell {shell} ({lbl}): more than {cfg.max_consecutive_fails} "
-                          f"consecutive failures — ending this shell at N={N}", flush=True)
+                if report_failure(shell, N, e_best, n_failed):
                     break
                 continue
             n_failed = 0
             opt_hist.append((N, float(best[0]), float(best[1])))
 
+    # ─── automatic mode (cfg.auto): probe, then let the fitted E(N) pick each next N ───
+
+    def auto_start(shell, N, opt_hist):
+        # warm start for any N outside the optima so far: cfg.start_extrapolation from >= 3 of them,
+        # else hold the nearest optimum
+        n0     = len(base.exponents[shell])
+        usable = [p for p in opt_hist if p[0] >= 2]
+        if not opt_hist:
+            if n0 == 1 and N > 1:
+                ln_a = float(log(base.exponents[shell][0]))
+                return array([ln_a + cfg.n1_guess_span / 2, -cfg.n1_guess_span], dtype=float64), "guess"
+            codec = from_registry(cfg.generator, m=cfg.m_params, n=N)
+            return array(codec.encode(base.exponents[shell]), dtype=float64), "encode"
+        if not usable:
+            if N == 1:
+                return array([opt_hist[-1][1], 0.0], dtype=float64), "hold"
+            return array([opt_hist[-1][1] + cfg.n1_guess_span / 2, -cfg.n1_guess_span], dtype=float64), "guess"
+        ns = [p[0] for p in usable]
+        if len(usable) >= 3 and (N > max(ns) or N < min(ns)):
+            m = cfg.start_extrapolation
+            return _extrapolate_start(opt_hist, N, cfg.n_fit_points, method=m), m
+        nearest = usable[0]
+        for p in usable:
+            if abs(p[0] - N) < abs(nearest[0] - N):
+                nearest = p
+        return _extrapolate_start([nearest], N), "hold"
+
+    def auto_next(energy, tried):
+        floor = cfg.auto_noise_floor
+        ns    = sorted(energy)
+        left  = cfg.auto_max_points - len(tried)
+        if len(ns) < 3:
+            return max(tried) + 2, f"only {len(ns)} converged points, no fit yet: up"
+        e_inf, A, b, _ = _cbs_fit(ns, [energy[n] for n in ns], floor)
+        top, top2 = ns[-1], ns[-2]
+        drop      = energy[top2] - energy[top]
+        if drop < -floor:
+            print(f"  [WARNING] energy rose by {-drop * 1e6:.2f} uEh from N={top2} to N={top}; "
+                  f"treated as converged", flush=True)
+        if drop > floor:
+            eps = energy[top] - e_inf
+            if eps > floor and b > 0:
+                nxt = int(round((sqrt(top) + log(eps / floor) / b / left) ** 2))
+            else:
+                nxt = top + 1
+            nxt = min(max(nxt, top + 1), top + cfg.auto_max_jump)
+            while nxt in tried:
+                nxt += 1
+            return nxt, (f"drop {drop * 1e6:.2f} uEh at the top > floor: up (fit E_inf {e_inf:.10f}, "
+                         f"b {b:.2f}, {eps * 1e6:.2f} uEh left at N={top})")
+        low, low2 = ns[0], ns[1]
+        x   = 2.0 * sqrt(low) - sqrt(low2)
+        nxt = int(round(x * x)) if x > 0 else 1
+        nxt = max(nxt, low - cfg.auto_max_jump)
+        if nxt >= low:
+            nxt = low - 1
+        while nxt >= 1 and nxt in tried:
+            nxt -= 1
+        if nxt < 1:
+            return None, f"drop {drop * 1e6:.2f} uEh at the top <= floor and nothing left below N={low}"
+        return nxt, f"drop {drop * 1e6:.2f} uEh at the top <= floor: down (fit E_inf {e_inf:.10f}, b {b:.2f})"
+
+    def auto_worker(shell):
+        lbl   = L_LABELS[shell]
+        n0    = len(base.exponents[shell])
+        probe = [n0, n0 - 2, n0 + 2] if n0 >= 3 else ([2, 1, 4] if n0 == 2 else [1, 3, 5])
+        print(f"=== shell {shell} ({lbl}): auto, probe N {probe}, at most {cfg.auto_max_points} points ===", flush=True)
+
+        opt_hist = []      # (N, a0, a1) of converged optima
+        energy   = {}      # N -> E_cma of converged optima
+        tried    = set()   # every N run, failed ones included
+        n_failed = 0
+        wall_n   = probe[1] if n0 == 1 else probe[0]
+        while len(tried) < cfg.auto_max_points:
+            if len(tried) < len(probe):
+                N = probe[len(tried)]
+            else:
+                N, why = auto_next(energy, tried)
+                if N is None:
+                    print(f"  [AUTO] shell {shell} ({lbl}): {why} — stopping after {len(tried)} points", flush=True)
+                    break
+                print(f"  [AUTO] shell {shell} ({lbl}): {why} -> N={N}", flush=True)
+            center, src = auto_start(shell, N, opt_hist)
+            tried.add(N)
+            e_best, best = run_point(shell, N, center, src, cfg.wall_search and N == wall_n)
+            if e_best >= 1e6:
+                n_failed += 1
+                if report_failure(shell, N, e_best, n_failed):
+                    break
+                continue
+            n_failed = 0
+            opt_hist.append((N, float(best[0]), float(best[1])))
+            energy[N] = e_best
+        if len(tried) >= cfg.auto_max_points:
+            print(f"  [AUTO] shell {shell} ({lbl}): used all {cfg.auto_max_points} points", flush=True)
+
     def shell_worker_logged(shell):
         try:
-            shell_worker(shell)
+            if cfg.auto:
+                auto_worker(shell)
+            else:
+                shell_worker(shell)
         except Exception:
             crashed[shell] = traceback.format_exc()
             print(f"  [ERROR] shell {shell} ({L_LABELS[shell]}) crashed; its remaining N are missing "

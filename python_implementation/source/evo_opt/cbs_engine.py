@@ -47,12 +47,34 @@ def _geom_predict(ns, ys, n_new, k=4):
     return float(y_inf + A * r ** t_new)
 
 
-def _extrapolate_start(opt_hist, n_new, n_fit_points=4):
+def _sr_predict(ns, amin, lnb, n_new, k=3):
+    # Schmidt & Ruedenberg (J. Chem. Phys. 71, 3951, 1979): optimal even-tempered parameters follow
+    # ln(lnβ) = b·ln N + b' and ln alpha_min = a·ln(β-1) + a'. Both are fitted through the k points
+    # nearest n_new. Unlike _geom_predict's r^N term, neither law can blow up below the data (Cr p/d
+    # optimistic start, 2026-11-25). k=3 scored best against the Li/B/P scan minima.
+    ns   = array(ns,   dtype=float64)
+    amin = array(amin, dtype=float64)
+    lnb  = array(lnb,  dtype=float64)
+    idx  = sort(argsort(abs(ns - float(n_new)))[:k])
+    ns, amin, lnb = ns[idx], amin[idx], lnb[idx]
+    lnb_pred = float(exp(polyval(polyfit(log(ns), log(lnb), 1), log(float(n_new)))))
+    x        = log(exp(lnb) - 1.0)
+    if x.max() == x.min():
+        amin_pred = float(amin.mean())
+    else:
+        amin_pred = float(polyval(polyfit(x, amin, 1), log(exp(lnb_pred) - 1.0)))
+    return amin_pred, lnb_pred
+
+
+def _extrapolate_start(opt_hist, n_new, n_fit_points=4, method="geom"):
     # predict [a0, a1] for n_new in (ln alpha_min, lnβ) space: the most diffuse exponent and the
     # log neighbour ratio lnβ = |a1|/(N-1), both N-stable, so the extra functions extend the tight
     # end. min(a0, a0+a1) handles the mirrored (a1 > 0) branch. N=1 optima are dropped (lnβ is
     # undefined for one function). Fewer than 3 usable points: hold the last alpha_min and ratio
     # — a 2-point line would turn a stalled CMA's artefact into a trend. Returns the a1 < 0 branch.
+    # method "geom": _geom_predict per parameter (can blow up below the data); "sr": _sr_predict.
+    if method not in ("geom", "sr"):
+        raise ValueError(f"method={method!r}: use 'geom' or 'sr'")
     usable = [p for p in opt_hist if p[0] >= 2]
     if not usable:
         last = opt_hist[-1]
@@ -63,6 +85,8 @@ def _extrapolate_start(opt_hist, n_new, n_fit_points=4):
     if len(usable) < 3:
         amin_pred = float(amin[-1])
         lnb_pred  = float(lnb[-1])
+    elif method == "sr":
+        amin_pred, lnb_pred = _sr_predict(ns, amin, lnb, n_new)
     else:
         amin_pred = _geom_predict(ns, amin, n_new, k=n_fit_points)
         lnb_pred  = _geom_predict(ns, lnb,  n_new, k=n_fit_points)
@@ -127,23 +151,33 @@ def _cma_one_n(shell, codec, n, base, start_params, objective, work_dir, sigma,
 # target N*, and verify. Pure functions on (N, E) data — no CMA, no objective.
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _cbs_fit(ns, es):
+def _cbs_fit(ns, es, noise_floor=None):
     # fit E(N) = E_inf + A·exp(-b·sqrt(N)). b is the only nonlinearity: grid-profile
     # it and solve (E_inf, A) closed-form per b, keep the best. Returns (E_inf,A,b,r2).
+    # noise_floor (Eh) given: each miss is divided by (E - E_min + noise_floor), so points further than
+    # the floor from converged count by relative miss and closer ones by absolute miss. Plain least
+    # squares (None) lets far-off low-N points swamp the rest (on the Li/B/P/Cr sweeps: misses up to
+    # 413% in the mEh region, E_inf up to 68 mEh off). The floor sets the energy scale the curve must
+    # get right: target passes each shell's tolerance (at chemical accuracy: N as plain in 126/129
+    # shells, without the blowups); a 1 uEh floor gives the best E_inf but fits the mEh region poorly.
     ns = array(ns, dtype=float64)
     es = array(es, dtype=float64)
     if len(ns) < 3:
         raise ValueError(f"_cbs_fit needs >= 3 points, got {len(ns)}")
+    if noise_floor is not None and noise_floor <= 0.0:
+        raise ValueError(f"_cbs_fit noise_floor must be > 0, got {noise_floor}")
 
     root = sqrt(ns)
+    w    = ones(len(ns)) if noise_floor is None else 1.0 / (es - es.min() + noise_floor)
     best = None
     for b in logspace(-1.0, 1.3, 400):        # b in ~[0.1, 20]
         design   = column_stack([ones(len(ns)), exp(-b * root)])
-        coef, *_ = lstsq(design, es, rcond=None)
-        sse      = float(((es - design @ coef) ** 2).sum())
-        if best is None or sse < best[0]:
-            best = (sse, float(coef[0]), float(coef[1]), float(b))
-    sse, e_inf, A, b = best
+        coef, *_ = lstsq(design * w[:, None], es * w, rcond=None)
+        cost     = float((((es - design @ coef) * w) ** 2).sum())
+        if best is None or cost < best[0]:
+            best = (cost, float(coef[0]), float(coef[1]), float(b))
+    _, e_inf, A, b = best
+    sse    = float(((es - e_inf - A * exp(-b * root)) ** 2).sum())
     ss_tot = float(((es - es.mean()) ** 2).sum())
     r2     = 1.0 - sse / ss_tot if ss_tot > 0.0 else 0.0
     return e_inf, A, b, r2
