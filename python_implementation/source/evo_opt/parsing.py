@@ -91,10 +91,23 @@ def make_replacer(exponent_set: Exponent_Set, job_id: Optional[str] = None):
 
     return replacer
 
+def is_genano_only(text: str) -> bool:
+    # a standalone GENANO job (genano_opt): &GENANO is the ONLY MOLCAS module and there is no basis
+    # placeholder. It reads the RUN/ONE/NAT files its >>COPY lines bring in, so it needs no &SEWARD
+    # and no basis. Anything else (any other module, or {BASIS}/NUMS/EXPS/CONT) is a normal template.
+    modules = [m.upper() for m in re.findall(r"^\s*&(\w+)", text, flags=re.MULTILINE)]
+    modules = [m for m in modules if m != "END"]
+    return modules == ["GENANO"] and BASIS_PLACEHOLDER not in text and not ADVANCED_PATTERN.search(text)
+
+
 def make_input_from_template(input_file: str | Path, template_file: str | Path, exponent_set: Exponent_Set, job_id: Optional[str] = None) -> None:
     input_file    = Path(input_file)
     template_file = Path(template_file)
     text          = template_file.read_text()
+
+    if is_genano_only(text):
+        input_file.write_text(text)
+        return
 
     if BASIS_PLACEHOLDER in text:
         if ADVANCED_PATTERN.search(text):

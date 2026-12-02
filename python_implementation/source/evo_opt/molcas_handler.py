@@ -1,9 +1,10 @@
 from pathlib import Path
 from typing import List, Optional
+import re
 import shutil
 from numpy import array, float64, ndarray
 from .exponent_handler import Exponent_Set
-from .parsing import make_input_from_template
+from .parsing import make_input_from_template, is_genano_only
 from .common import Job_Status
 import subprocess
 
@@ -214,6 +215,12 @@ class Molcas_Job:
         """
         method_lines    = []
         in_seward_block = False
+
+        text = self.template_path.read_text()
+        if is_genano_only(text):
+            # standalone GENANO job (see parsing.is_genano_only): no &SEWARD, the method is the &GENANO block
+            start = re.search(r"^\s*&GENANO", text, flags=re.MULTILINE | re.IGNORECASE).start()
+            return "\n".join(ln.strip() for ln in text[start:].splitlines() if ln.strip() and not ln.strip().startswith("*"))
 
         with open(self.template_path) as f:
             for line in f:
