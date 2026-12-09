@@ -15,6 +15,8 @@ _args = _arg_parser.parse_args()
 EXPO_FILE      = "Li.expo"     # primitive basis; every input runs on it uncontracted
 RUN_SCRIPT     = "run.sh"
 EXTRACT_SCRIPT = "extract.sh"
+CENTER         = None          # GENANO Center: the atom's label in the inputs' SEWARD block (e.g. "P1").
+                               # None -> the atom name in EXPO_FILE
 
 # one entry per MOLCAS calculation (state). Each file is a template with {BASIS} that copies its
 # RUN001, ONE001, NAT001 (NAT002.. for more roots) to $CurrDir, see pipeline_core/GENANO_OPT_SPEC.txt
@@ -60,6 +62,7 @@ cfg = GenANO_Config(
     objective        = OBJECTIVE,
     run_script       = RUN_SCRIPT,
     extract_script   = EXTRACT_SCRIPT,
+    center           = CENTER,
     target           = TARGET,
     scan_all_sizes   = SCAN_ALL_SIZES,
     optimize_weights = OPTIMIZE_WEIGHTS,

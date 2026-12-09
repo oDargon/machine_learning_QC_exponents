@@ -71,6 +71,8 @@ def _seward_block(text):
             break
         if on:
             out.append(lines[i])
+            if s.startswith("END OF INPUT"):
+                break
     return "\n".join(out)
 
 
@@ -144,6 +146,8 @@ def run_genano_opt(cfg: GenANO_Config) -> Path:
 
     prim = Exponent_Set.from_file(SUBMIT_DIR / cfg.expo_file)
     prim.uncontract_all()
+    # a <RES_CONTRACTION> block from the expo file would survive copy() and make a failed GENANO run look done
+    prim.resulting_contraction = None
     center = cfg.center if cfg.center is not None else prim.atom_name
 
     energy_cfg = Job_Manager_Config(executor_type=Executor_Type.LOCAL_BASH, execution_script=run_scr,
@@ -192,8 +196,6 @@ def run_genano_opt(cfg: GenANO_Config) -> Path:
         print(f"  {labels[k]:>12}: E = {E_prim[labels[k]]:.10f}   ({n} set{'s' if n > 1 else ''})", flush=True)
 
     n_sets = sum(n_nat)
-    if n_sets > 10:
-        raise SystemExit(f"genano_opt: GENANO takes at most 10 sets, these inputs give {n_sets}")
 
     # set r of a state reads its RUN00r/ONE00r if the input copied one, else RUN001/ONE001
     copies    = ""
@@ -226,6 +228,10 @@ def run_genano_opt(cfg: GenANO_Config) -> Path:
         done = run_jobs(genano_cfg, jobs, batch_dir / "jobs")
         out  = []
         for i in range(len(done)):
+            log = done[i].output_file
+            if log is not None and Path(log).exists() and "Too many sets specified" in Path(log).read_text(errors="replace"):
+                raise SystemExit(f"genano_opt: GENANO was given {n_sets} sets, more than this Molcas build's MxSets "
+                                 f"(genano/parm.fh); it would silently drop the rest, see {log}")
             rc = done[i].exponent_set.resulting_contraction
             out.append(None if rc is None else ([int(m.shape[0]) for m in rc], rc, done[i].output_file))
         return out

@@ -21,8 +21,9 @@ STATE INPUTS
 
 - If a run fails or RUN001 / ONE001 / NAT001 is missing, the module stops.
 - An &GENANO in an input is allowed and ignored by the module.
-- At most 10 sets in total over all states: GENANO's compile-time limit (MxSets in
-  genano/parm.fh). Above it GENANO silently uses only the first 10, so the module stops.
+- Sets in total over all states are limited by GENANO's compile-time MxSets (genano/parm.fh,
+  10 in stock Molcas). The module does not cap them; if GENANO reports "Too many sets" (it
+  would silently use only the first MxSets), the module stops.
 
 
 GENANO INPUT
