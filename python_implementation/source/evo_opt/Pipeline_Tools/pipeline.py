@@ -30,7 +30,7 @@ TEMPLATE_FULL   = "temp_full.inp"   # fully uncontracted
 RUN_SCRIPT      = "run.sh"
 EXTRACT_SCRIPT  = "extract.sh"
 USE_CONTRACTION = True
-LIN_DEP_TOL     = 1e-8     # sweep + optimize: a shell with overlap min eigenvalue below this skips MOLCAS, recorded as 2e6
+LIN_DEP_TOL     = 1e-6     # sweep + optimize: a shell with overlap min eigenvalue below this skips MOLCAS, recorded as 2e6
 
 
 

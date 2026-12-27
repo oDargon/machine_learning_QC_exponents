@@ -6,10 +6,18 @@ from numpy import array, float64, ndarray
 from .exponent_handler import Exponent_Set
 from .parsing import make_input_from_template, is_genano_only
 from .common import Job_Status
+from .start_orbitals import Start_Orbital_Error, write_projected_start
 import subprocess
 
 
 
+
+
+PROJECTORB_START = "start.InpOrb"
+PROJECTORB_ERROR = "projectorb_error.txt"
+# MOLCAS keeps the FileOrb path in a Character(128) (Include/general.fh, StartOrbFile): one character more
+# and RASSCF stops with "RdVec: File not found"
+PROJECTORB_PATH  = 128
 
 
 class Molcas_Job:
@@ -27,7 +35,8 @@ class Molcas_Job:
         logging: bool   = False,
         name: str       = None,
         rasorbs: None | Path | str | List[Path | str] = None,
-        
+        projectorb: None | Path | str = None,
+
     ):
         
         self.job_id         = job_id
@@ -55,6 +64,12 @@ class Molcas_Job:
         self.extract_file = self.job_dir / ("extractor.sh")
         self.raw_rasorbs  = rasorbs
         self.rasorb_files = []
+
+        # ProjectOrb: folder with the reference job (j.inp, j.RasOrb). The template's &RASSCF must read
+        # FileOrb $CurrDir/start.InpOrb; the start file is projected onto every job's own basis
+        self.projectorb       = Path(projectorb) if projectorb is not None else None
+        self.projectorb_file  = self.job_dir / PROJECTORB_START
+        self.projectorb_error = None
     
     def prepare_job(self):
         if (self.logging): print(f"[MolcasJob] Preparing job '{self.job_id}' in {self.job_dir}")
@@ -94,6 +109,24 @@ class Molcas_Job:
             dst = self.job_dir / src.name
             shutil.copy(src, dst)
             self.rasorb_files.append(dst)
+
+        if self.projectorb is not None:
+            if len(str(self.projectorb_file)) > PROJECTORB_PATH:
+                raise RuntimeError(
+                    f"ProjectOrb: the start file path has {len(str(self.projectorb_file))} characters, MOLCAS reads "
+                    f"at most {PROJECTORB_PATH} ({self.projectorb_file}). Use a shorter work dir."
+                )
+            try:
+                write_projected_start(self.projectorb / "j.RasOrb", self.projectorb / "j.inp", self.input_file, self.projectorb_file)
+            except Start_Orbital_Error as e:
+                # a basis the reference cannot be projected onto is a failed candidate, not a failed run:
+                # the job is never submitted and scores like a failed MOLCAS job
+                self.projectorb_error = str(e)
+                (self.job_dir / PROJECTORB_ERROR).write_text(self.projectorb_error + "\n")
+                self.status = Job_Status.FAILED
+                if self.logging:
+                    print(f"[MolcasJob] ProjectOrb refused job '{self.job_id}': {self.projectorb_error}")
+                return
 
         self.status = Job_Status.PREPARED
         # self.exponent_set.save(self.job_dir)

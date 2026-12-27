@@ -81,8 +81,10 @@ class Sweep_Config:
 
     # a point whose swept shell has an overlap-matrix min eigenvalue below this is not run in MOLCAS
     # but scored 2e6 (CASPT2 there is noise that can come out spuriously low, and it can hang MOLCAS).
-    # B p's spurious lows had 1.4e-9 and 3.2e-9; the closest real optimum on Li/B/P has 1e-5. 0 disables.
-    lin_dep_tol: float = 1e-8
+    # B p's spurious lows had 1.4e-9 and 3.2e-9; the closest real optimum on Li/B/P has 1e-5. Between 1e-8
+    # and 1e-6 the Li energy is round-off noise of up to 1e-6 Eh that depends on the starting orbitals.
+    # 0 disables.
+    lin_dep_tol: float = 1e-6
 
     # automatic mode: n_increases, n_step and use_extrapolation are ignored. Per shell, probe N_ref-2,
     # N_ref, N_ref+2 (N_ref = the shell's size in expo_file; 1, 2, 4 if N_ref=2; 1, 3, 5 if N_ref=1).

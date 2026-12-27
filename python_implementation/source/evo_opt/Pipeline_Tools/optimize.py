@@ -74,8 +74,13 @@ SEED = None   # int -> every per-shell CMA uses it (reproducible shell trajector
               # Global-eval timing is wall-clock driven, so the global trace is not reproducible either way.
 
 # --- linear dependence ---
-LIN_DEP_TOL = 1e-8   # a candidate whose optimized shell has an overlap min eigenvalue below this skips
+LIN_DEP_TOL = 1e-6   # a candidate whose optimized shell has an overlap min eigenvalue below this skips
                      # MOLCAS and is recorded as 2e6. 0 disables. See Optimize_Config.lin_dep_tol
+
+# --- ProjectOrb start orbitals ---
+PROJECTORB_REFERENCE = ""   # folder in the submit dir with the reference job (j.inp, j.RasOrb); "" = off.
+                            # Both templates must read FileOrb $CurrDir/start.InpOrb and hold no &GUESSORB.
+                            # Needs USE_CONTRACTION = False. See Optimize_Config.projectorb_reference
 
 # ═══ END USER CONFIGURATION ═══════════════════════════════════════════════════
 
@@ -113,5 +118,6 @@ cfg = Optimize_Config(
     cross_shell_warmup_gens  = CROSS_SHELL_WARMUP_GENS,
     seed                     = SEED,
     lin_dep_tol              = LIN_DEP_TOL,
+    projectorb_reference     = PROJECTORB_REFERENCE,
 )
 run_optimize(cfg)

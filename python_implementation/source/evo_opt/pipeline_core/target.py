@@ -47,7 +47,7 @@ class Target_Config:
     # warn ([UNPHYSICAL] in the log) when a start shell leaves what the sweep explored by more than
     # start_check_margin exponent spacings (the shell's mean swept ln beta), or is linearly dependent
     start_check_margin: float = 2.5
-    lin_dep_tol:        float = 1e-8
+    lin_dep_tol:        float = 1e-6
 
 
 def check_start_shell(l, exps, pts, margin, lin_dep_tol):

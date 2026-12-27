@@ -36,6 +36,9 @@ class Job_Manager_Config:
     pull_rasorb: bool                      = False
     cleanup_remote: bool                   = True 
 
+    # ProjectOrb: folder with the reference job (j.inp, j.RasOrb); None -> jobs start as the template says
+    projectorb: Optional[Path]             = None
+
 class Job_Manager:
 
     def __init__(
@@ -59,6 +62,7 @@ class Job_Manager:
         remote_pullback_policy: Remote_Pullback_Policy = Remote_Pullback_Policy.STANDARD,
         pull_rasorb: bool                      = False,
         cleanup_remote: bool                   = True,
+        projectorb: Optional[str | Path]       = None,
     ):
 
         self.execution_script = Path(execution_script).resolve()
@@ -98,6 +102,14 @@ class Job_Manager:
         self.remote_pullback_policy = remote_pullback_policy
         self.pull_rasorb            = pull_rasorb
         self.cleanup_remote         = cleanup_remote
+        self.projectorb             = Path(projectorb).resolve() if projectorb is not None else None
+
+        if self.projectorb is not None:
+            for name in ("j.inp", "j.RasOrb"):
+                if not (self.projectorb / name).is_file():
+                    raise FileNotFoundError(f"ProjectOrb reference: {self.projectorb / name} not found")
+            if executor_type in REMOTE_EXECUTORS:
+                raise ValueError("ProjectOrb is not supported with remote executors")
 
         self._validate_remote_settings()
 
@@ -179,6 +191,7 @@ class Job_Manager:
             input_name    = job_name,
             logging       = log_flag,
             rasorbs       = rasorbs,
+            projectorb    = self.projectorb,
         )
 
         job.prepare_job()
@@ -406,6 +419,7 @@ class Job_Manager:
             remote_pullback_policy  = self.remote_pullback_policy,
             pull_rasorb             = self.pull_rasorb,
             cleanup_remote          = self.cleanup_remote,
+            projectorb              = self.projectorb,
         )
 
         # Clear jobs and reset counter
@@ -435,6 +449,7 @@ class Job_Manager:
             remote_pullback_policy  = config.remote_pullback_policy,
             pull_rasorb             = config.pull_rasorb,
             cleanup_remote          = config.cleanup_remote,
+            projectorb              = config.projectorb,
         )
         
         

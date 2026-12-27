@@ -57,7 +57,7 @@ WALL_CONFIRM = 1.0
 
 # a point whose swept shell has an overlap min eigenvalue below this skips MOLCAS and is
 # recorded as 2e6 (linearly dependent). 0 disables. See Sweep_Config.lin_dep_tol
-LIN_DEP_TOL = 1e-8
+LIN_DEP_TOL = 1e-6
 
 # automatic mode: per shell, probe N_start-2, N_start, N_start+2, then the fitted E(N) decides each next N
 # (up while the last drop is above AUTO_NOISE_FLOOR, else down, else stop). N_INCREASES, N_STEP and

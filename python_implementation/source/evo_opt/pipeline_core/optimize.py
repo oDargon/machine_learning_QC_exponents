@@ -11,6 +11,8 @@ from ..job_manager import Job_Manager_Config
 from ..common import Executor_Type, L_LABELS
 from ..cma_opt_2 import evaluate_initial
 from ..cma_shell_opt import Shell_Optimization
+from ..parsing import make_input_from_template
+from ..start_orbitals import write_projected_start
 
 
 @dataclass
@@ -82,7 +84,14 @@ class Optimize_Config:
     # a candidate whose optimized shell has an overlap-matrix min eigenvalue below this is not run in
     # MOLCAS but scored 2e6 (CASPT2 there is noise that can come out spuriously low, and it can hang
     # MOLCAS). Same default and reasoning as Sweep_Config.lin_dep_tol. 0 disables.
-    lin_dep_tol: float = 1e-8
+    lin_dep_tol: float = 1e-6
+
+    # ProjectOrb start orbitals: a folder (a name in the submit dir, or an absolute path) holding the
+    # reference job, j.inp and j.RasOrb. Every job then starts RASSCF from the reference orbitals projected
+    # onto its own basis, so both templates must read FileOrb $CurrDir/start.InpOrb and hold no &GUESSORB.
+    # Needs use_contraction = False (the projection takes uncontracted shells only). A candidate the
+    # projection refuses is not run and scores like a failed job. Empty -> jobs start as the templates say.
+    projectorb_reference: str = ""
 
     # Subdirectory of submit_dir/results to write this run's outputs into. Empty means
     # results/ itself, which is the historical behaviour. Set it when several runs share a
@@ -162,6 +171,19 @@ def run_optimize(cfg: Optimize_Config) -> tuple[Exponent_Set, float, float]:
     run_scr       = stage(cfg.run_script)
     extract_scr   = stage(cfg.extract_script)
 
+    projectorb = None
+    if cfg.projectorb_reference:
+        if cfg.use_contraction:
+            raise ValueError("projectorb_reference needs use_contraction = False: the projection takes "
+                             "uncontracted shells only.")
+        ref_src = Path(cfg.projectorb_reference)
+        if not ref_src.is_absolute():
+            ref_src = SUBMIT_DIR / cfg.projectorb_reference
+        projectorb = START_DIR / "projectorb_reference"
+        projectorb.mkdir(exist_ok=True)
+        for name in ("j.inp", "j.RasOrb"):
+            shutil.copy(ref_src / name, projectorb / name)
+
     _n_flags       = len(cfg.optimize_flags)
     _gen_sizes     = per_shell(cfg.generation_size,   _n_flags, "GENERATION_SIZE")
     _threads_shell = per_shell(cfg.threads_per_shell, _n_flags, "THREADS_PER_SHELL")
@@ -209,6 +231,7 @@ def run_optimize(cfg: Optimize_Config) -> tuple[Exponent_Set, float, float]:
         execution_script   = run_scr,
         extraction_script  = extract_scr,
         overwrite_existing = True,
+        projectorb         = projectorb,
     )
     objective      = Ground_Energy_Objective(template,      job_cfg)
     full_objective = Ground_Energy_Objective(template_full, job_cfg)
@@ -217,6 +240,19 @@ def run_optimize(cfg: Optimize_Config) -> tuple[Exponent_Set, float, float]:
 
     init_source = basis.copy(no_energy=True)
     init_source.uncontract_all()   # guarantee a fully uncontracted starting point regardless of input .expo
+
+    # a reference, template or start basis that ProjectOrb refuses stops the run here with the module's own
+    # message, before any MOLCAS job; later refusals are single failed candidates
+    if projectorb is not None:
+        check_dir = WORK_DIR / "projectorb_check"
+        check_dir.mkdir(exist_ok=True)
+        templates = [template, template_full]
+        for k in range(len(templates)):
+            check_inp = check_dir / f"{templates[k].stem}.input"
+            make_input_from_template(check_inp, templates[k], init_source)
+            write_projected_start(projectorb / "j.RasOrb", projectorb / "j.inp", check_inp, check_dir / "start.InpOrb")
+        print(f"ProjectOrb          : on, reference {ref_src}")
+
     init_uncontracted = evaluate_initial(init_source, full_objective, WORK_DIR / "initial_uncontracted", threads=1)
 
     print(f"Uncontracted energy : {init_uncontracted.energy:.10f} Eh")
