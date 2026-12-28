@@ -74,9 +74,10 @@ ACCEPTED_RASSCF = {
     "THRS": "reals3",
     "LEVS": "real",
     "SDAV": "int",
+    "OUTO": "line",
 }
 
-RASSCF_NAMES = "FileOrb, Spin, Nactel, Inactive, Ras2, Symmetry, CIRoot, THRS, LEVShift, SDAVidson"
+RASSCF_NAMES = "FileOrb, Spin, Nactel, Inactive, Ras2, Symmetry, CIRoot, THRS, LEVShift, SDAVidson, OutOrbitals"
 
 # the &SEWARD records accepted: Title and Symmetry take one value line, Basis set an inline basis block to
 # 'End of basis', the rest are flags that do not change the basis or the symmetry
@@ -91,7 +92,9 @@ ACCEPTED_SEWARD = {
 }
 
 # the modules a template-family input holds; any other module, or an EMIL command line, raises
-TEMPLATE_MODULES = ("SEWARD", "GUESSORB", "RASSCF", "CASPT2")
+# MOTRA, CCSDT, GUGA and MRCI run after RASSCF and read its orbitals, so they do not change the start (as CASPT2);
+# OutOrbitals changes only the orbitals RASSCF writes at its end
+TEMPLATE_MODULES = ("SEWARD", "GUESSORB", "RASSCF", "CASPT2", "MOTRA", "CCSDT", "GUGA", "MRCI")
 FAMILY           = "the module supports only the pipeline's template family (THEORY.md, Supported inputs)"
 
 # Fortran list-directed integers as the templates write them; more values than this raise before a repeat
