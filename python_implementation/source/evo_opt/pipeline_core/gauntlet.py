@@ -1,7 +1,7 @@
 import csv
 import shutil
 from pathlib import Path
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from numpy import zeros, float64
 
@@ -9,6 +9,8 @@ from ..exponent_handler import Exponent_Set
 from ..objectives import Ground_Energy_Objective
 from ..job_manager import Job_Manager_Config
 from ..common import Executor_Type
+from ..molcas_handler import PROJECTORB_START, check_projectorb, stage_projectorb_reference
+from ..start_orbitals import Start_Orbital_Error
 
 
 @dataclass
@@ -29,6 +31,11 @@ class Gauntlet_Config:
 
     # True : <CONTRACTION> if non-trivial, else <RES_CONTRACTION>, else uncontracted. False: all uncontracted.
     use_contraction: bool = False
+
+    # ProjectOrb start orbitals: a folder with one subfolder per input, named as the input file without its ending and
+    # holding the reference job of that input (j.inp, j.RasOrb). Its template must read FileOrb $CurrDir/start.InpOrb and
+    # hold no &GUESSORB. An input without a subfolder runs unchanged. "" = off
+    projectorb_references: str = ""
 
 
 def run_gauntlet(cfg: Gauntlet_Config) -> Path:
@@ -80,6 +87,11 @@ def run_gauntlet(cfg: Gauntlet_Config) -> Path:
     expo_names = [f.stem for f in expo_files]
     inp_names  = [f.stem for f in input_files]
 
+    # the jobs of an input go to WORK_DIR/<name>, which is emptied first
+    for name in inp_names:
+        if name in ("Start", ".", ".."):
+            raise SystemExit(f"gauntlet: an input cannot be called '{name}.inp', its job folder would overwrite the run's own files")
+
     n_expo = len(expos)
     n_inp  = len(input_files)
     print(f"gauntlet: {n_expo} basis set(s) x {n_inp} input(s) = {n_expo * n_inp} jobs, "
@@ -110,11 +122,41 @@ def run_gauntlet(cfg: Gauntlet_Config) -> Path:
         overwrite_existing = True,
     )
 
+    # every start file is made once before any job: an input whose reference fits none of the bases stops the run, a single
+    # basis that cannot hold the orbitals gives a FAILED cell, with the reason printed here
+    references = [None] * n_inp
+    if cfg.projectorb_references:
+        ref_root = Path(cfg.projectorb_references)
+        ref_root = ref_root if ref_root.is_absolute() else SUBMIT_DIR / ref_root
+        if not ref_root.is_dir():
+            raise SystemExit(f"gauntlet: no folder {ref_root} with the ProjectOrb references")
+        unused = sorted(d.name for d in ref_root.iterdir() if d.is_dir() and d.name not in inp_names)
+        if unused:
+            print(f"  ProjectOrb: references without an input here, not used: {', '.join(unused)}")
+        for j in range(n_inp):
+            if not (ref_root / inp_names[j]).is_dir():
+                if PROJECTORB_START in input_files[j].read_text():
+                    raise SystemExit(f"gauntlet: input '{inp_names[j]}' reads {PROJECTORB_START}, but there is no reference {ref_root / inp_names[j]}")
+                print(f"  ProjectOrb: input '{inp_names[j]}' has no reference, it runs as it is")
+                continue
+            stage_dir = START_DIR / "projectorb" / inp_names[j]
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            references[j] = stage_projectorb_reference(ref_root / inp_names[j], SUBMIT_DIR, stage_dir)
+            refused       = []
+            for i in range(n_expo):
+                try:
+                    check_projectorb(references[j], input_files[j], expos[i], stage_dir / "check")
+                except Start_Orbital_Error as e:
+                    refused.append(f"basis '{expo_names[i]}': {e}")
+            if len(refused) == n_expo:
+                raise SystemExit(f"gauntlet: ProjectOrb can make no start file for input '{inp_names[j]}':\n  " + "\n  ".join(refused))
+            print(f"  ProjectOrb: input '{inp_names[j]}' starts from its reference" + "".join(f"\n    will fail, {r}" for r in refused))
+
     # failure sentinel: the objective stamps 1e6 on any job whose energy could not be read
     energies = zeros((n_expo, n_inp), dtype=float64)
 
     for j in range(n_inp):
-        objective = Ground_Energy_Objective(input_files[j], job_cfg)
+        objective = Ground_Energy_Objective(input_files[j], replace(job_cfg, projectorb=references[j]))
         # fresh copies so a failed cell can't inherit the previous column's energy
         batch = [expos[i].copy(no_energy=True) for i in range(n_expo)]
         print(f"  [{j + 1}/{n_inp}] input '{inp_names[j]}': running {n_expo} basis set(s)...", flush=True)

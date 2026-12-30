@@ -67,6 +67,10 @@ AUTO_MAX_POINTS  = 6        # per shell, probe included
 AUTO_NOISE_FLOOR = 1e-6     # Eh; a drop at or below this counts as converged
 AUTO_MAX_JUMP    = 3        # largest step in N
 
+# ProjectOrb start orbitals: folder in the submit dir with the reference job (j.inp, j.RasOrb); "" = off. The
+# templates must read FileOrb $CurrDir/start.InpOrb and hold no &GUESSORB
+PROJECTORB_REFERENCE = ""
+
 # ═══ END USER CONFIGURATION ═══════════════════════════════════════════════════
 
 cfg = Sweep_Config(
@@ -102,5 +106,6 @@ cfg = Sweep_Config(
     auto_max_points       = AUTO_MAX_POINTS,
     auto_noise_floor      = AUTO_NOISE_FLOOR,
     auto_max_jump         = AUTO_MAX_JUMP,
+    projectorb_reference  = PROJECTORB_REFERENCE,
 )
 run_sweep(cfg)

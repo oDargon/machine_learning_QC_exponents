@@ -33,6 +33,11 @@ START_NAME     = "start"
 # False: every basis runs fully uncontracted.
 USE_CONTRACTION = False
 
+# ProjectOrb start orbitals: folder in the submit dir with one subfolder per input, named as the input file without .inp and
+# holding the reference job of that input (j.inp, j.RasOrb); an input without one runs unchanged. "" = off. The
+# templates with a reference must read FileOrb $CurrDir/start.InpOrb and hold no &GUESSORB
+PROJECTORB_REFERENCES = ""
+
 # ═══ END USER CONFIGURATION ═══════════════════════════════════════════════════
 
 cfg = Gauntlet_Config(
@@ -48,5 +53,6 @@ cfg = Gauntlet_Config(
     subtract_start  = SUBTRACT_START,
     start_name      = START_NAME,
     use_contraction = USE_CONTRACTION,
+    projectorb_references = PROJECTORB_REFERENCES,
 )
 run_gauntlet(cfg)

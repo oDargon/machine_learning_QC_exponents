@@ -20,6 +20,12 @@ STATE INPUTS
     >>COPY $Project.Pt2Orb  $CurrDir/NAT001
 
 - If a run fails or RUN001 / ONE001 / NAT001 is missing, the module stops.
+- PROJECTORB = True: the scoring jobs start from the state's own orbitals on the primitive
+  basis, projected onto each contraction, instead of from &GUESSORB. The module writes that
+  input itself (Start/projected/<label>.inp: no &GUESSORB, FileOrb in &RASSCF). The input
+  needs one more copy, and a work dir short enough for Molcas' 128-character file names:
+
+    >>COPY $Project.RasOrb  $CurrDir/ORB001
 - An &GENANO in an input is allowed and ignored by the module.
 - Sets in total over all states are limited by GENANO's compile-time MxSets (genano/parm.fh,
   10 in stock Molcas). The module does not cap them; if GENANO reports "Too many sets" (it

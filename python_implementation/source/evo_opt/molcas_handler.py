@@ -1,12 +1,12 @@
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Sequence
 import re
 import shutil
 from numpy import array, float64, ndarray
 from .exponent_handler import Exponent_Set
 from .parsing import make_input_from_template, is_genano_only
 from .common import Job_Status
-from .start_orbitals import Start_Orbital_Error, write_projected_start
+from .start_orbitals import Start_Orbital_Error, basis_shells, write_projected_start
 import subprocess
 
 
@@ -14,10 +14,49 @@ import subprocess
 
 
 PROJECTORB_START = "start.InpOrb"
-PROJECTORB_ERROR = "projectorb_error.txt"
+PROJECTORB_ERROR   = "projectorb_error.txt"
+PROJECTORB_QUALITY = "projectorb_quality.txt"
 # MOLCAS keeps the FileOrb path in a Character(128) (Include/general.fh, StartOrbFile): one character more
 # and RASSCF stops with "RdVec: File not found"
 PROJECTORB_PATH  = 128
+# "overlap" or "energy" (see project_start_orbitals); the same for every job of a run
+PROJECTORB_WEIGHTING = "overlap"
+
+
+def stage_projectorb_reference(reference, submit_dir: Path, start_dir: Path) -> Optional[Path]:
+    # copies the reference job (j.inp, j.RasOrb) into the run's own folder. reference: a folder name in the submit
+    # dir or an absolute path; empty -> no ProjectOrb
+    if not reference:
+        return None
+    src = Path(reference)
+    if not src.is_absolute():
+        src = submit_dir / src
+    projectorb = start_dir / "projectorb_reference"
+    projectorb.mkdir(exist_ok=True)
+    for name in ("j.inp", "j.RasOrb"):
+        shutil.copy(src / name, projectorb / name)
+    return projectorb
+
+
+def check_projectorb(projectorb: Path, template: Path, basis: Exponent_Set, check_dir: Path, *, free: Sequence[int] = ()):
+    # one start file made before any job runs: a reference, template or basis that ProjectOrb refuses stops the run
+    # with the module's own message (later refusals are single failed candidates). Returns its quality report. free: the
+    # shells whose size changes during the run; they get the reference's primitives, which hold its orbitals, so that a
+    # too small first size does not pass for a wrong reference
+    check_dir.mkdir(exist_ok=True)
+    if len(free) > 0:
+        basis  = basis.copy(no_energy=True)
+        shells = basis_shells(projectorb / "j.inp")
+        for l in free:
+            if l >= len(basis.exponents):
+                continue
+            if l < len(shells) and len(shells[l].exponents) > 0:
+                basis.set_shell_exponents(l, shells[l].exponents)
+            else:
+                basis.uncontract_shell(l)
+    make_input_from_template(check_dir / "check.input", template, basis)
+    return write_projected_start(projectorb / "j.RasOrb", projectorb / "j.inp", check_dir / "check.input",
+                                 check_dir / PROJECTORB_START, weighting=PROJECTORB_WEIGHTING)
 
 
 class Molcas_Job:
@@ -117,7 +156,11 @@ class Molcas_Job:
                     f"at most {PROJECTORB_PATH} ({self.projectorb_file}). Use a shorter work dir."
                 )
             try:
-                write_projected_start(self.projectorb / "j.RasOrb", self.projectorb / "j.inp", self.input_file, self.projectorb_file)
+                quality = write_projected_start(self.projectorb / "j.RasOrb", self.projectorb / "j.inp", self.input_file, self.projectorb_file,
+                                                weighting=PROJECTORB_WEIGHTING)
+                lost    = quality.electrons_lost()
+                (self.job_dir / PROJECTORB_QUALITY).write_text(f"worst held {quality.worst_held():.6f}"
+                                                               + (f", electrons outside the basis {lost:.6f}" if lost is not None else "") + "\n")
             except Start_Orbital_Error as e:
                 # a basis the reference cannot be projected onto is a failed candidate, not a failed run:
                 # the job is never submitted and scores like a failed MOLCAS job

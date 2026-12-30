@@ -30,6 +30,8 @@ TEMPLATE_FULL   = "temp_full.inp"   # fully uncontracted
 RUN_SCRIPT      = "run.sh"
 EXTRACT_SCRIPT  = "extract.sh"
 USE_CONTRACTION = True
+PROJECTORB_REFERENCE = ""   # sweep + optimize: folder in the submit dir with the reference job (j.inp, j.RasOrb); "" = off.
+                            # Both templates must then read FileOrb $CurrDir/start.InpOrb and hold no &GUESSORB
 LIN_DEP_TOL     = 1e-6     # sweep + optimize: a shell with overlap min eigenvalue below this skips MOLCAS, recorded as 2e6
 
 
@@ -197,6 +199,7 @@ else:
         auto_max_points       = SWEEP_AUTO_MAX_POINTS,
         auto_noise_floor      = SWEEP_AUTO_FLOOR,
         auto_max_jump         = SWEEP_AUTO_MAX_JUMP,
+        projectorb_reference  = PROJECTORB_REFERENCE,
     )
     print("\n########## STAGE 1/3 : SWEEP ##########\n")
     csv_path, e_initial = run_sweep(sweep_cfg)
@@ -254,6 +257,7 @@ optimize_cfg = Optimize_Config(
     cross_shell_warmup_gens  = CROSS_SHELL_WARMUP_GENS,
     seed                     = OPT_SEED,
     lin_dep_tol              = LIN_DEP_TOL,
+    projectorb_reference     = PROJECTORB_REFERENCE,
 )
 print("\n########## STAGE 3/3 : OPTIMIZE ##########\n")
 best_exp, best_energy, e_target_unopt = run_optimize(optimize_cfg)

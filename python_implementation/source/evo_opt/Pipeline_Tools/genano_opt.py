@@ -49,6 +49,9 @@ GENERATION_SIZE  = 6
 MAX_GENERATIONS  = 30
 STOP_TOL         = 1e-5    # stop the weight search once the last 5 generation bests agree to this
 
+PROJECTORB = False         # True: every contracted job starts from its state's own primitive-basis orbitals; each input
+                           # must then also ">>COPY $Project.RasOrb $CurrDir/ORB001"
+
 TOTAL_CORES = 6            # max MOLCAS jobs run concurrently
 SEED        = None         # int -> reproducible CMA; None -> random
 
@@ -70,6 +73,7 @@ cfg = GenANO_Config(
     generation_size  = GENERATION_SIZE,
     max_generations  = MAX_GENERATIONS,
     stop_tol         = STOP_TOL,
+    projectorb       = PROJECTORB,
     total_cores      = TOTAL_CORES,
     seed             = SEED,
 )

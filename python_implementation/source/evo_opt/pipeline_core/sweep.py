@@ -14,6 +14,7 @@ from ..cma_opt_2 import evaluate_initial
 from ..tempering import from_registry
 from ..cma_shell_opt import Shell_Optimization, shell_overlap_min_eig, LIN_DEP_ENERGY
 from ..cbs_engine import _extrapolate_start, _cbs_fit
+from ..molcas_handler import check_projectorb, stage_projectorb_reference
 
 
 @dataclass
@@ -98,6 +99,10 @@ class Sweep_Config:
     auto_noise_floor: float = 1e-6
     auto_max_jump:    int   = 3
 
+    # ProjectOrb start orbitals, as Optimize_Config.projectorb_reference: a folder with the reference job (j.inp,
+    # j.RasOrb), projected onto every N of the swept shell. Empty -> off
+    projectorb_reference: str = ""
+
 
 def run_sweep(cfg: Sweep_Config) -> tuple[Path, float | None]:
     if cfg.m_params != 2:
@@ -129,24 +134,43 @@ def run_sweep(cfg: Sweep_Config) -> tuple[Path, float | None]:
 
     exp = Exponent_Set.from_file(exp_path)
 
+    projectorb = stage_projectorb_reference(cfg.projectorb_reference, SUBMIT_DIR, START_DIR)
+    if projectorb is not None:
+        print(f"ProjectOrb: on, reference {cfg.projectorb_reference}")
+
     job_cfg = Job_Manager_Config(
         executor_type      = Executor_Type.LOCAL_BASH,
         execution_script   = run_scr,
         extraction_script  = extract_scr,
         overwrite_existing = True,
+        projectorb         = projectorb,
     )
     energy_objective = Ground_Energy_Objective(template_cont, job_cfg)
     full_objective   = Ground_Energy_Objective(template_full, job_cfg) if cfg.use_contraction else None
+
+    if projectorb is not None:
+        first = exp.copy(no_energy=True)
+        first.uncontract_all()   # as evaluate_initial does for the bootstrap, and as all jobs without contraction
+        if cfg.use_contraction:
+            for t in (template_full, template_cont):
+                check_projectorb(projectorb, t, first, WORK_DIR / "projectorb_check")
+        else:
+            for l in cfg.shells:
+                check_projectorb(projectorb, template_cont, first, WORK_DIR / "projectorb_check", free=(l,))
 
     # ─── frozen backdrop (contracted or not) ──────────────────────────────────
 
     if cfg.use_contraction:
         print("=== bootstrap contraction ===")
+        exp.resulting_contraction = None   # one saved in the .expo would pass for this run's if the first job makes none
         boot = evaluate_initial(exp, full_objective, WORK_DIR, threads=cfg.total_threads, subdir_name="bootstrap")
         if boot.resulting_contraction is None:
             raise RuntimeError("bootstrap produced no contraction")
         base = boot.copy(no_energy=True)
         base.change_contraction(boot.resulting_contraction)
+        for l in cfg.shells:
+            if projectorb is not None:
+                check_projectorb(projectorb, template_cont, base, WORK_DIR / "projectorb_check", free=(l,))
         e_initial = float(boot.energy)   # uncontracted energy of the input basis (for the pipeline report)
         print(f"  bootstrap E (uncontracted): {boot.energy:.10f} Eh")
         # the frozen backdrop every shell was swept against — inverse_target loads this

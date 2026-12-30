@@ -1,15 +1,24 @@
 import os
 import re
-import tempfile
 from fractions import Fraction
+from math import comb
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Union
+from uuid import uuid4
 
 from numpy import abs as np_abs
-from numpy import array, asarray, diag, eye, finfo, float64, hstack, isfinite, ix_, kron, ndarray, outer, sqrt, zeros
+from numpy import array, asarray, diag, eye, finfo, float64, hstack, isfinite, ix_, kron, ndarray, ones, outer, sqrt, zeros
 from numpy.linalg import LinAlgError, eigh, norm, qr, svd
 
-from .exponent_handler import Exponent_Set
+try:
+    from .exponent_handler import Exponent_Set
+except ImportError:
+    from evo_opt.exponent_handler import Exponent_Set
+
+
+# ProjectOrb, generalized from version 6: shells may be contracted in the reference and in the job (inline, or a library
+# label), the job may have fewer l shells than the reference, and the optimizer's contraction templates (&GENANO with its
+# >>COPY lines, several &RASSCF sections) are read. For the inputs version 6 accepts, the files are the same bytes
 
 
 # Molcas' own type-index letters (property_util/wrvec_.f, Crypt = 'fi123sd'); the first five are occupied
@@ -75,9 +84,14 @@ ACCEPTED_RASSCF = {
     "LEVS": "real",
     "SDAV": "int",
     "OUTO": "line",
+    "CHAR": "int",
+    "ITER": "ints",
+    "TITL": "title",
+    "LUMO": "flag",
 }
 
-RASSCF_NAMES = "FileOrb, Spin, Nactel, Inactive, Ras2, Symmetry, CIRoot, THRS, LEVShift, SDAVidson, OutOrbitals"
+RASSCF_NAMES = ("FileOrb, Spin, Nactel, Inactive, Ras2, Symmetry, CIRoot, THRS, LEVShift, SDAVidson, OutOrbitals, Charge, "
+                "ITERation, Title, LumOrb")
 
 # the &SEWARD records accepted: Title and Symmetry take one value line, Basis set an inline basis block to
 # 'End of basis', the rest are flags that do not change the basis or the symmetry
@@ -89,13 +103,47 @@ ACCEPTED_SEWARD = {
     "FINI": "flag",
     "NOPA": "flag",
     "RX2C": "flag",
+    "DOUG": "flag",
+    "DK2H": "flag",
 }
 
 # the modules a template-family input holds; any other module, or an EMIL command line, raises
 # MOTRA, CCSDT, GUGA and MRCI run after RASSCF and read its orbitals, so they do not change the start (as CASPT2);
 # OutOrbitals changes only the orbitals RASSCF writes at its end
-TEMPLATE_MODULES = ("SEWARD", "GUESSORB", "RASSCF", "CASPT2", "MOTRA", "CCSDT", "GUGA", "MRCI")
+# &GENANO reads the files its >>COPY lines made from the finished calculations
+TEMPLATE_MODULES = ("SEWARD", "GUESSORB", "RASSCF", "CASPT2", "MOTRA", "CCSDT", "GUGA", "MRCI", "GENANO")
+AFTER_RASSCF     = ("CASPT2", "MOTRA", "CCSDT", "GUGA", "MRCI", "GENANO")
 FAMILY           = "the module supports only the pipeline's template family (THEORY.md, Supported inputs)"
+
+# the EMIL lines accepted, all after the first &RASSCF: copies of $Project.* onto the file names &GENANO reads
+# (RUN001, ONE001, NAT001, or RUN00$I in a loop; ORB001 for genano_opt), in the scratch folder or in $CurrDir, their
+# removal, and the loop around them
+# the loop variable is one letter: EMIL exports it to the environment and does not restore it (pymolcas,
+# abstract_flow.py), so a name like MOLCAS_ITER would change how a later RASSCF starts (proc_inp.f, Is_First_Iter)
+_GENANO_FILE  = re.compile(r"^(?:\$(?:CurrDir|\{CurrDir\})/)?(RUN|ONE|NAT|ORB)(\d{3}|\d{0,2}\$(\{[A-Za-z]\}|[A-Za-z]))$")
+_PROJECT      = re.compile(r"^\$(Project|\{Project\})\.[\w.]+(\$(\{[A-Za-z]\}|[A-Za-z]))?$")
+_PROJECT_FILE = re.compile(r"^\$(?:Project|\{Project\})(\.[\w.]+)$")
+_FOREACH      = re.compile(r"^FOREACH\s+([A-Za-z])\s+IN\s+\(\s*\d+(\s*,\s*\d+)*\s*\)$", re.IGNORECASE)
+_VARIABLE     = re.compile(r"\$\{?([A-Za-z])\}?$")
+
+# a basis given by a library label (B.ANO-RCC...4s3p2d.) is read from the basis_library of the Molcas installation as
+# rdbsl.f and getbs.f do. Accepted are all-electron libraries with spherical functions, by the contraction type in
+# basistype.tbl or the header of the library file (SEC, the 6-31G family, has Cartesian functions)
+LIBRARY_TYPES = ("ANO", "CCC", "SEG", "RAF")
+L_LETTERS     = "SPDFGHIK"
+_SIZES        = re.compile(r"(\d+)([A-Z])")
+
+# the norms in which the projected orbital can be closest to the reference orbital (project_start_orbitals)
+WEIGHTINGS = ("overlap", "energy")
+
+# the energy-weighted orbitals are used only if their smallest singular value is this many times their rounding level
+ENERGY_MARGIN = 100.0
+
+# the titles of the orbital files that hold occupation numbers (rasscf/write_orbital_files.f)
+_NATURAL = re.compile(r"RASSCF (average \(pseudo-natural\)|natural) orbitals")
+
+# Molcas keeps a file name in 128 characters (Include/general.fh, StartOrbFile)
+PATH_LENGTH = 128
 
 # Fortran list-directed integers as the templates write them; more values than this raise before a repeat
 # count is expanded
@@ -180,6 +228,8 @@ class Projection_Quality:
         self.types          = [""] * n
         self.ref_index      = [array([], dtype=int) for _ in range(n)]
         self.held           = [zeros(0) for _ in range(n)]
+        self.occupations    = None
+        self.cut_occupation = [0.0] * n
         self.block_held     = [{} for _ in range(n)]
         self.l_weights      = [zeros((0, 0)) for _ in range(n)]
         self.l_values       = [[] for _ in range(n)]
@@ -190,6 +240,11 @@ class Projection_Quality:
         self.virtual_rule   = [""] * n
         self.virtual_unique = [True] * n
         self.route          = [""] * n
+        self.weighting      = [""] * n
+        self.n_functions    = [{} for _ in range(n)]
+        self.contracted     = ""
+        self.cut_orbitals   = [[] for _ in range(n)]
+        self.cut_weight     = [0.0] * n
         self.offl_removed   = [0.0] * n
         self.makeup_change  = [0.0] * n
         self.spaces_source  = ""
@@ -201,6 +256,36 @@ class Projection_Quality:
             if len(self.held[g]) > 0:
                 worst = min(worst, float(self.held[g].min()))
         return worst
+
+    def electrons_lost(self) -> Optional[float]:
+        # the electrons of the reference that lie outside the new basis: occupation x (1 - held), and all of a cut
+        # orbital. held alone also counts empty active orbitals, which matter little (Li 2p). None without occupations
+        if self.occupations is None:
+            return None
+        lost = float(sum(self.cut_occupation))
+        for g in range(len(self.held)):
+            for i in range(len(self.held[g])):
+                lost += float(self.occupations[g][i]) * max(0.0, 1.0 - float(self.held[g][i]))
+        return lost
+
+    def undetermined(self) -> List[str]:
+        # an active orbital with exactly 2 (or 0) electrons can be turned into the inactive (virtual) orbitals of its l
+        # without changing the RASSCF wavefunction, so its energy does not say where that angle should be: it follows from
+        # the start. CASPT2 can depend on it. Exactly: to 1e-8 electrons, in the reference
+        out = []
+        if self.occupations is None:
+            return out
+        for g in range(len(self.held)):
+            ls = [self.l_values[g][int(self.l_weights[g][i].argmax())] for i in range(len(self.held[g]))]
+            for i in range(len(ls)):
+                n = float(self.occupations[g][i])
+                if self.types[g][i] not in "123":
+                    continue
+                inactive = any(self.types[g][k] == "i" and ls[k] == ls[i] for k in range(len(ls)))
+                virtual  = self.n_functions[g].get(ls[i], 0) > ls.count(ls[i])
+                if (n >= 2.0 - 1.0e-8 and inactive) or (n <= 1.0e-8 and virtual):
+                    out.append(f"{self.irrep_labels[g]} {self.ref_index[g][i]} (l={ls[i]}, {n:.0f} electrons)")
+        return out
 
     def worst_block(self) -> float:
         worst = 1.0
@@ -214,6 +299,8 @@ class Projection_Quality:
 
     def lines(self) -> List[str]:
         out = [f"job orbital spaces: {self.spaces_source}"]
+        if self.contracted:
+            out.append(f"contracted shells: {self.contracted}")
         for k in range(len(self.state)):
             out.append(f"state: {self.state[k]}")
         for g in range(len(self.irrep_labels)):
@@ -227,8 +314,15 @@ class Projection_Quality:
             if self.route[g]:
                 removed = (f", largest reference off-l weight removed {self.offl_removed[g]:.1e} (fraction of the "
                            f"orbital's norm)" if self.route[g] == "per l" else "")
+                if self.weighting[g] not in ("", "overlap"):
+                    out.append(f"  weighting: {self.weighting[g]}")
                 out.append(f"  projection {self.route[g]}{removed}, largest change of an orbital's l-weights "
                            f"{self.makeup_change[g]:.1e}")
+            for k in range(len(self.cut_orbitals[g])):
+                i, code, l = self.cut_orbitals[g][k]
+                out.append(f"  cut: reference orbital {i} ('{code}', l={l}): the new basis has no l={l} shell")
+            if self.cut_weight[g] > 0.0:
+                out.append(f"  largest weight of a kept orbital in l shells the new basis lacks: {self.cut_weight[g]:.1e}")
             blocks = ", ".join(f"{code} {self.block_held[g][code]:.6f}" if self.block_held[g][code] >= 1.0e-3 else
                                f"{code} {self.block_held[g][code]:.3e}" for code in self.block_held[g])
             if blocks:
@@ -240,6 +334,13 @@ class Projection_Quality:
                     f"  {self.types[g][i]}  ref orbital {self.ref_index[g][i]:3d}  held {self.held[g][i]:.8f}  "
                     f"l={self.l_values[g][best]} weight {lw[best]:.6f}"
                 )
+        free = self.undetermined()
+        if free:
+            out.append(f"undetermined: active reference orbital(s) {', '.join(free)}: mixing them with the inactive (or, if empty, "
+                       f"virtual) orbitals of the same l does not change the RASSCF energy; the result follows the start, and "
+                       f"CASPT2 can depend on it")
+        if self.occupations is not None:
+            out.append(f"electrons of the reference outside the new basis: {self.electrons_lost():.6f}")
         return out
 
 
@@ -282,7 +383,7 @@ def _name(source) -> str:
 def _exponents(values, l: int, rounded: bool) -> ndarray:
     try:
         raw = array([float(v) for v in values], dtype=float64)
-    except (TypeError, ValueError) as e:
+    except (TypeError, ValueError, OverflowError) as e:
         raise Start_Orbital_Error(f"shell l={l}: exponents are not numbers: {e}") from e
     if not isfinite(raw).all():
         raise Start_Orbital_Error(f"shell l={l}: exponent is not a finite number: {list(values)}")
@@ -297,42 +398,107 @@ def _is_input(basis) -> bool:
     return isinstance(basis, (str, Path))
 
 
+class Shell:
+    # the functions of one l: the primitives and, for a contracted shell, the matrix (primitives x functions) over
+    # normalized primitives. Molcas normalizes every contracted function (gateway_util/nrmlz.f), so the columns are
+    # scaled to norm 1 here. coefficients is None for an uncontracted shell (unit matrix)
+
+    def __init__(self, exponents, contraction=None, l: int = 0):
+        if isinstance(l, bool) or not isinstance(l, int) or l < 0:
+            raise Start_Orbital_Error(f"Shell: l = {l!r}, a whole number >= 0 is needed")
+        self.l            = l
+        self.exponents    = _exponents(exponents, l, False)
+        self.coefficients = None
+        if contraction is None:
+            return
+        try:
+            c = asarray(contraction, dtype=float64)
+        except (TypeError, ValueError, OverflowError) as e:
+            raise Start_Orbital_Error(f"shell l={l}: the contraction is not a matrix of numbers: {e}") from e
+        n = len(self.exponents)
+        if c.ndim != 2 or c.shape[0] != n:
+            raise Start_Orbital_Error(f"shell l={l}: contraction matrix {c.shape} for {n} exponents (primitives x functions)")
+        if c.shape == (n, n) and (c == eye(n)).all():
+            return
+        if not isfinite(c).all():
+            raise Start_Orbital_Error(f"shell l={l}: a contraction coefficient is not a finite number")
+        if c.shape[1] > n:
+            raise Start_Orbital_Error(f"shell l={l}: {c.shape[1]} contracted functions of {n} primitives are linearly dependent")
+        norm2 = ((radial_overlap(self.exponents, self.exponents, l) @ c) * c).sum(axis=0) if c.size else zeros(0)
+        if not isfinite(norm2).all():
+            raise Start_Orbital_Error(f"shell l={l}: the norm of a contracted function is not a finite number")
+        if (norm2 < 1.0e-12).any():
+            raise Start_Orbital_Error(
+                f"shell l={l}: contracted function {int(norm2.argmin()) + 1} has norm^2 {norm2.min():.1e}; Molcas stops "
+                f"below 1e-12 (nrmlz.f, 'zero column')"
+            )
+        self.coefficients = c / sqrt(norm2)
+
+    def __len__(self) -> int:
+        return len(self.exponents) if self.coefficients is None else self.coefficients.shape[1]
+
+    @property
+    def contracted(self) -> bool:
+        return self.coefficients is not None
+
+    @property
+    def n_primitives(self) -> int:
+        return len(self.exponents)
+
+
+def _as_shell(shell, l: int) -> Shell:
+    # the norm of a contracted function depends on l, so a contracted Shell belongs to the l it was made for
+    if not isinstance(shell, Shell):
+        return Shell(shell, None, l)
+    if shell.contracted and shell.l != l:
+        raise Start_Orbital_Error(f"a contracted Shell made for l={shell.l} is used as l={l}")
+    return shell
+
+
 def shell_exponents(basis) -> List[ndarray]:
-    # the order of the primitives must be the one Molcas reads. A Molcas input is read as written, and an
-    # Exponent_Set is the array parsing.format_basis_block writes. A plain list carries no order of its own,
-    # so it must follow the package convention (strictly descending), or the caller passes the input instead
+    shells = basis_shells(basis)
+    return [shells[l].exponents for l in range(len(shells))]
+
+
+def basis_shells(basis) -> List[Shell]:
+    # the order of the functions must be the one Molcas reads. A Molcas input is read as written, and an
+    # Exponent_Set is the array parsing.format_basis_block writes (its contraction matrices are functions x
+    # primitives and are written whatever contracted_shells says). A plain list carries no order of its own, so
+    # its primitives must follow the package convention (strictly descending), or the caller passes the input
     if _is_input(basis):
-        shells = read_inline_basis(basis)
-    elif isinstance(basis, Exponent_Set):
+        return read_basis_shells(basis)
+    out = []
+    if isinstance(basis, Exponent_Set):
         if len(basis.contractions) != len(basis.exponents):
             raise Start_Orbital_Error(
                 f"Exponent_Set: {len(basis.contractions)} contraction matrices for {len(basis.exponents)} shells"
             )
         for l in range(len(basis.exponents)):
-            c = asarray(basis.contractions[l], dtype=float64)
-            if c.ndim != 2 or c.shape[0] != c.shape[1]:
-                raise Start_Orbital_Error(f"shell l={l} is contracted; only uncontracted primitive shells are supported")
-            if c.shape[0] != len(basis.exponents[l]):
+            a = _exponents(basis.exponents[l], l, True) if len(basis.exponents[l]) > 0 else zeros(0)
+            try:
+                c = asarray(basis.contractions[l], dtype=float64)
+            except (TypeError, ValueError) as e:
+                raise Start_Orbital_Error(f"shell l={l}: the contraction is not a matrix of numbers: {e}") from e
+            if c.ndim != 2 or c.shape[1] != len(a):
+                raise Start_Orbital_Error(f"shell l={l}: contraction matrix {c.shape} for {len(a)} exponents")
+            written = zeros((c.shape[1], c.shape[0]))
+            for i in range(c.shape[1]):
+                for j in range(c.shape[0]):
+                    written[i, j] = float(f"{c[j, i]:.{WRITTEN_DECIMALS}f}")
+            out.append(Shell(a, written, l))
+        return out
+    for l in range(len(basis)):
+        if isinstance(basis[l], Shell):
+            out.append(_as_shell(basis[l], l))
+            continue
+        a = _exponents(basis[l], l, True) if len(basis[l]) > 0 else zeros(0)
+        for k in range(1, len(a)):
+            if not a[k] < a[k - 1]:
                 raise Start_Orbital_Error(
-                    f"shell l={l}: contraction matrix {c.shape} for {len(basis.exponents[l])} exponents"
+                    f"shell l={l}: exponents given as a plain list must be strictly descending, the order the "
+                    f"package writes them in; for any other order pass the Molcas input itself (got {list(a)})"
                 )
-            written = array([[float(f"{c[i, j]:.{WRITTEN_DECIMALS}f}") for j in range(c.shape[1])] for i in range(c.shape[0])])
-            if c.size and not (written == eye(c.shape[0])).all():
-                raise Start_Orbital_Error(f"shell l={l} is contracted; only uncontracted primitive shells are supported")
-        shells = basis.exponents
-    else:
-        shells = basis
-    out = []
-    for l in range(len(shells)):
-        a = _exponents(shells[l], l, not _is_input(basis)) if len(shells[l]) > 0 else zeros(0)
-        if not _is_input(basis) and not isinstance(basis, Exponent_Set):
-            for k in range(1, len(a)):
-                if not a[k] < a[k - 1]:
-                    raise Start_Orbital_Error(
-                        f"shell l={l}: exponents given as a plain list must be strictly descending, the order the "
-                        f"package writes them in; for any other order pass the Molcas input itself (got {list(a)})"
-                    )
-        out.append(a)
+        out.append(Shell(a, None, l))
     return out
 
 
@@ -348,7 +514,36 @@ def radial_kinetic(exp_a, exp_b, l: int) -> ndarray:
     return (2 * l + 3) * outer(a, b) / (a[:, None] + b[None, :]) * radial_overlap(a, b, l)
 
 
-def irrep_layout(shells: List[ndarray], symmetry: str = "xyz"):
+def _contract(M: ndarray, left, right) -> ndarray:
+    if left is not None:
+        M = left.T @ M
+    return M if right is None else M @ right
+
+
+def shell_overlap(a: Shell, b: Shell, l: int) -> ndarray:
+    return _contract(radial_overlap(a.exponents, b.exponents, l), a.coefficients, b.coefficients)
+
+
+def shell_kinetic(a: Shell, b: Shell, l: int) -> ndarray:
+    return _contract(radial_kinetic(a.exponents, b.exponents, l), a.coefficients, b.coefficients)
+
+
+def _shell_overlap_size(a: Shell, b: Shell, l: int) -> ndarray:
+    # the sum of the absolute values of the terms of each element of shell_overlap: what its rounding error scales
+    # with. The primitive overlaps are positive, so for two uncontracted shells it is the overlap itself
+    return _contract(radial_overlap(a.exponents, b.exponents, l),
+                     None if a.coefficients is None else np_abs(a.coefficients),
+                     None if b.coefficients is None else np_abs(b.coefficients))
+
+
+def _shell_energy_size(a: Shell, b: Shell, l: int) -> ndarray:
+    # the same for the overlap plus the kinetic energy (both positive for primitives)
+    return _contract(radial_overlap(a.exponents, b.exponents, l) + radial_kinetic(a.exponents, b.exponents, l),
+                     None if a.coefficients is None else np_abs(a.coefficients),
+                     None if b.coefficients is None else np_abs(b.coefficients))
+
+
+def irrep_layout(shells: List[Union[Shell, ndarray]], symmetry: str = "xyz"):
     # Molcas orders the symmetry-adapted functions of an irrep by centre, then l, then the component
     # (m), then the contracted function (gateway_util/soctl_seward.f, loops 200-205). One atom at the
     # origin: each AO is its own SO, and under inversion an l shell lies wholly in ag (even l) or au (odd l)
@@ -378,13 +573,17 @@ def _irrep_matrix(shells_row, blocks_row, n_row, shells_col, blocks_col, n_col, 
     return M
 
 
-def _radial_metric(exps, l: int):
-    s, U = eigh(radial_overlap(exps, exps, l))
-    if not s[0] > len(exps) * EPS * s[-1]:
+def _radial_metric(shell: Shell, l: int):
+    s, U = eigh(shell_overlap(shell, shell, l))
+    n    = len(shell)
+    tol  = n * EPS * s[-1]
+    if shell.contracted:
+        tol = max(tol, (n + 2 * shell.n_primitives) * EPS * float(norm(_shell_overlap_size(shell, shell, l), 2)))
+    if not s[0] > tol:
         raise Start_Orbital_Error(
-            f"shell l={l}: overlap matrix numerically singular (smallest eigenvalue {s[0]:.3e} <= {len(exps)} x "
-            f"machine epsilon x largest): its {len(exps)} functions cannot be told apart in double precision "
-            f"(two exponents equal or nearly equal)"
+            f"shell l={l}: overlap matrix numerically singular (smallest eigenvalue {s[0]:.3e} <= {tol:.1e}, the "
+            f"rounding level): its {n} functions cannot be told apart in double precision (two exponents equal or "
+            f"nearly equal{', or contracted functions linearly dependent' if shell.contracted else ''})"
         )
     return s, U
 
@@ -506,7 +705,7 @@ def _virtuals(Phi, Psi, shells, blocks, n_b, S_bb, T_bb, X):
             s, U       = _radial_metric(shells[l], l)
             to_coords  = diag(sqrt(s)) @ U.T
             from_coord = U @ diag(1.0 / sqrt(s))
-            Tc         = from_coord.T @ radial_kinetic(shells[l], shells[l], l) @ from_coord
+            Tc         = from_coord.T @ shell_kinetic(shells[l], shells[l], l) @ from_coord
             cols       = [k for k in range(n_occ) if int(W[k].argmax()) == i]
             C_block    = Psi[off:off + w * nl, cols]
             r, V_r     = _radial_rank(C_block, l, nl, to_coords)
@@ -798,6 +997,8 @@ def _input_lines(source) -> List[str]:
     text = _parsed("the input", source, read)
     out  = []
     for line in text.splitlines():
+        if line.lstrip().startswith(">") and (";" in line or "/*" in line or "//" in line):
+            raise Start_Orbital_Error(f"{_name(source)}: EMIL command '{line.strip()}' with ';' or a comment is not supported")
         records = line.split(";")
         for r in range(len(records)):
             rec  = records[r]
@@ -807,7 +1008,7 @@ def _input_lines(source) -> List[str]:
             cut = rec.find("//")
             if cut >= 0:
                 rec = rec[:cut]
-            if "/*" in rec and not head.startswith(">"):
+            if "/*" in rec:
                 raise Start_Orbital_Error(f"{_name(source)}: '/* ... */' block comments are not supported ('{rec.strip()}')")
             pieces = rec.split("=")
             for p in range(len(pieces)):
@@ -845,16 +1046,59 @@ def _module_blocks(lines: List[str], names) -> List[List[str]]:
 def _template_lines(source) -> List[str]:
     # the records of a template-family input: its modules are among TEMPLATE_MODULES and it holds no EMIL command
     # (a '>' line could copy or rename files, which the module cannot follow)
-    lines = _input_lines(source)
+    lines  = _input_lines(source)
+    rasscf = False
+    loop   = ""
     for i in range(len(lines)):
         head = lines[i].strip()
         if head.startswith(">"):
-            raise Start_Orbital_Error(f"{_name(source)}: EMIL command '{head}'; {FAMILY}")
+            if _after_eq(lines[i]) or (i + 1 < len(lines) and _after_eq(lines[i + 1])):
+                raise Start_Orbital_Error(f"{_name(source)}: EMIL command '{head}' with '='; {FAMILY}")
+            loop = _emil(head, rasscf, loop, source)
+            continue
+        if loop and head:
+            raise Start_Orbital_Error(f"{_name(source)}: '{head}' inside >>FOREACH; only >>COPY and >>RM; {FAMILY}")
         if head.startswith("&") and _module_name(head) not in TEMPLATE_MODULES:
             raise Start_Orbital_Error(
                 f"{_name(source)}: module '{head.split()[0]}' is not one of &{', &'.join(TEMPLATE_MODULES)}; {FAMILY}"
             )
+        if head.startswith("&") and _module_name(head) == "RASSCF":
+            rasscf = True
+        if head.startswith("&") and _module_name(head) in AFTER_RASSCF and not rasscf:
+            raise Start_Orbital_Error(f"{_name(source)}: module '{head.split()[0]}' comes before &RASSCF; {FAMILY}")
+    if loop:
+        raise Start_Orbital_Error(f"{_name(source)}: >>FOREACH without >>ENDDO")
     return lines
+
+
+def _emil(head: str, rasscf: bool, loop: str, source) -> str:
+    # accepts the staging of &GENANO and nothing else; returns the variable of the loop open after this line, or ""
+    text  = re.sub(r"^>{1,3}", "", head).strip()
+    words = text.split()
+    key   = words[0].upper() if words else ""
+    ok    = False
+    if key == "COPY":
+        ok = len(words) == 3 and bool(_PROJECT.match(words[1])) and bool(_GENANO_FILE.match(words[2]))
+    elif key == "RM":
+        ok = len(words) == 2 and bool(_GENANO_FILE.match(words[1]))
+    elif key == "FOREACH":
+        found = _FOREACH.match(text)
+        ok    = not loop and found is not None
+        loop  = found.group(1) if found is not None else loop
+    elif key == "ENDDO":
+        ok   = bool(loop) and len(words) == 1
+        loop = ""
+    if key in ("COPY", "RM"):
+        for k in range(1, len(words)):
+            used = _VARIABLE.search(words[k])
+            ok   = ok and (used is None or used.group(1) == loop)
+    if not ok or not rasscf:
+        raise Start_Orbital_Error(
+            f"{_name(source)}: EMIL command '{head}'{'' if rasscf else ' before &RASSCF'}: only '>>COPY $Project.X "
+            f"RUN001' (ONE001, NAT001, ORB001, also as $CurrDir/RUN001), '>>RM RUN001' and a >>FOREACH loop of these over whole numbers with a "
+            f"one-letter variable, after &RASSCF; {FAMILY}"
+        )
+    return loop
 
 
 def _key4(line: str) -> str:
@@ -1015,6 +1259,12 @@ def _rasscf_keys(block: List[str], source) -> Dict[str, List[int]]:
         keys[key] = [i]
         kind      = ACCEPTED_RASSCF[key]
         count     = 1
+        if kind == "flag":
+            # LumOrb: how a finished reference was started; next to FileOrb it changes nothing (proc_inp.f, KeyLUMO)
+            if len(block[i].split()) > 1 or (i + 1 < len(block) and _after_eq(block[i + 1])):
+                raise Start_Orbital_Error(f"{name}: '{block[i].strip()}' in &RASSCF takes no value")
+            i += 1
+            continue
         if kind == "ciroot":
             first = _ints(block[_value_lines(block, i, 1, source)[0]], source, block[i].strip())
             if not (len(first) == 3 and first[2] == 1):
@@ -1027,9 +1277,18 @@ def _rasscf_keys(block: List[str], source) -> Dict[str, List[int]]:
             _numbers(text, 1, source, block[i].strip())
         elif kind == "int" and len(_ints(text, source, block[i].strip())) != 1:
             raise Start_Orbital_Error(f"{name}: '{block[i].strip()}' needs one whole number, got '{text.strip()}'")
-        elif kind == "path" and _key4(text) in RASSCF_KEYWORDS:
+        elif key == "ITER" and len(_ints(text, source, block[i].strip())) != 2:
+            raise Start_Orbital_Error(f"{name}: '{block[i].strip()}' needs two whole numbers, got '{text.strip()}'")
+        elif key == "OUTO" and _key4(text) != "CANO":
+            raise Start_Orbital_Error(f"{name}: OutOrbitals '{text.strip()}' is not accepted, only Canonical; {FAMILY}")
+        elif kind == "title" and (text.strip()[0] in "!*&>" or "$" in text or re.match(r"end\s*of\s*input", text.strip(), re.I)):
             raise Start_Orbital_Error(
-                f"{name}: the FileOrb value '{text.strip()}' starts like the &RASSCF keyword {_key4(text).strip()}; "
+                f"{name}: the title '{text.strip()}' is not accepted: Molcas drops, expands or ends the input at such a line, "
+                f"and then reads the next line as the title (rasscf/cpinp.f, molcas_wrapper.py)"
+            )
+        elif kind in ("path", "title") and _key4(text) in RASSCF_KEYWORDS:
+            raise Start_Orbital_Error(
+                f"{name}: the {'FileOrb value' if kind == 'path' else 'title'} '{text.strip()}' starts like the &RASSCF keyword {_key4(text).strip()}; "
                 f"Molcas could read it as that keyword (rasscf/scan_inp.f, setpos.f)"
             )
         i = lines[-1] + 1
@@ -1053,7 +1312,7 @@ def _seward_keys(block: List[str], source) -> Dict[str, List[int]]:
         if key not in ACCEPTED_SEWARD:
             raise Start_Orbital_Error(
                 f"{name}: '{block[i].strip()}' in &SEWARD is not an accepted keyword (accepted: Title, Symmetry, "
-                f"Basis set, Expert, Finite, NoPack, RX2C); {FAMILY}"
+                f"Basis set, Expert, Finite, NoPack, RX2C, Douglas-Kroll, DK2H); {FAMILY}"
             )
         if key in keys:
             raise Start_Orbital_Error(f"{name}: &SEWARD gives '{block[i].strip()}' twice; give it once (one atom)")
@@ -1138,8 +1397,17 @@ def read_symmetry(source) -> str:
     return " ".join(_value(block, keys["SYMM"][0], source).split()).lower()
 
 
-def read_inline_basis(source) -> List[ndarray]:
+def read_basis_shells(source) -> List[Shell]:
     return _basis_data(source)[1]
+
+
+def read_inline_basis(source) -> List[ndarray]:
+    # the exponents of an uncontracted basis, as in version 6
+    shells = _basis_data(source)[1]
+    for l in range(len(shells)):
+        if shells[l].contracted:
+            raise Start_Orbital_Error(f"{_name(source)}: shell l={l} is contracted; use read_basis_shells")
+    return [shells[l].exponents for l in range(len(shells))]
 
 
 def _basis_data(source):
@@ -1173,6 +1441,201 @@ def _whole(token: str, source, what: str) -> int:
     return int(token)
 
 
+def basis_library() -> Path:
+    # where Molcas looks (gateway_util/findbasis.f); the driver sets MOLCAS from ~/.Molcas/molcas when it is not set
+    if os.environ.get("MOLCAS_BASIS", "").strip():
+        return Path(os.environ["MOLCAS_BASIS"].strip())
+    if os.environ.get("MOLCAS", "").strip():
+        return Path(os.environ["MOLCAS"].strip()) / "basis_library"
+    driver = Path.home() / ".Molcas" / "molcas"
+    words  = " ".join(_library_text(driver)).split() if driver.is_file() else []
+    if words:
+        return Path(words[0]) / "basis_library"
+    raise Start_Orbital_Error(
+        "a basis is given by a library label, but the Molcas basis library was not found: set MOLCAS to the Molcas "
+        "folder (or MOLCAS_BASIS to the library folder)"
+    )
+
+
+def _library_text(path: Path) -> List[str]:
+    try:
+        return path.read_text(errors="replace").splitlines()
+    except OSError as e:
+        raise Start_Orbital_Error(f"{path}: cannot read: {e}") from e
+
+
+def _library_sizes(text: str, label: str) -> List[int]:
+    sizes = _SIZES.findall(text)
+    if not sizes or "".join(n + x for n, x in sizes) != text:
+        raise Start_Orbital_Error(f"basis label '{label}': the contraction '{text}' is not of the form 4s3p2d")
+    if len(sizes) > len(L_LETTERS) or [x for n, x in sizes] != list(L_LETTERS[:len(sizes)]):
+        raise Start_Orbital_Error(f"basis label '{label}': the shells of '{text}' are not s, p, d, ... in order")
+    return [int(n) for n, x in sizes]
+
+
+def library_basis(label: str, library=None):
+    # nuclear charge and shells of a library label, as Molcas builds them (gateway_util/rdbsl.f, getbs.f)
+    return _parsed("the basis library", f"basis label '{str(label).strip()[:80]}'", lambda: _library_basis(str(label), library))
+
+
+def _library_basis(label: str, library):
+    folder = Path(library) if library is not None else basis_library()
+    name   = label.strip().upper()
+    if (folder / "basis.tbl").is_file():
+        for line in _library_text(folder / "basis.tbl"):
+            words = [x for x in line.upper().split(" ") if x]
+            if len(words) > 1 and not line.startswith(("#", " ")) and words[0] == name.rstrip("."):
+                name = words[1]
+                break
+    if " " in name:
+        raise Start_Orbital_Error(f"basis label '{label}': blanks in the label")
+    atom, kind, author, prims, sizes, aux = (name.split(".") + [""] * 6)[:6]
+    if not atom or not kind or name.split(".")[6:] not in ([], [""]):
+        raise Start_Orbital_Error(f"basis label '{label}' is not of the form element.type.author.primitives.functions.")
+    if kind.startswith("AUX") or author in ("PAM", "FRAGMENT") or (kind in ("ANO", "ECP", "PSD") and not sizes):
+        raise Start_Orbital_Error(f"basis label '{label}': an auxiliary, PAM or fragment basis, or a type that needs the number of functions")
+    file = folder / f"{kind}.{author}"
+    if not author or not file.is_file():
+        file = folder / kind
+    if not file.is_file():
+        raise Start_Orbital_Error(f"basis label '{label}': no file {kind} in the basis library {folder}")
+    lines = _library_text(file)
+    known = ["", ""]
+    if (folder / "basistype.tbl").is_file():
+        for line in _library_text(folder / "basistype.tbl"):
+            words = line.split()
+            if len(words) > 2 and words[0] == file.name:
+                known = words[1:3]
+                break
+    start = None
+    head  = True
+    for i in range(len(lines)):
+        if lines[i].startswith("/"):
+            head = False
+            f = (lines[i][1:].split()[0].upper().split(".") + [""] * 6)[:6] if lines[i][1:].split() else [""] * 6
+            if f[0] != atom or f[1] != kind or (author and f[2] != author) or (prims and f[3] != prims) or (aux and f[5] != aux):
+                continue
+            if sizes and not kind.startswith("ANO") and f[4] != sizes:
+                continue
+            start = i
+            break
+        words = lines[i].split()
+        if head and len(words) > 1 and words[0] == "#Contraction":
+            known[0] = words[1]
+        if head and len(words) > 1 and words[0] == "#AllElectron":
+            known[1] = words[1]
+    if start is None:
+        raise Start_Orbital_Error(f"basis label '{label}' is not in the library file {file}")
+    if known[0] not in LIBRARY_TYPES or known[1] not in ("AE_", "YES"):
+        raise Start_Orbital_Error(
+            f"basis label '{label}': the library {file.name} is of type {known}; only all-electron libraries with "
+            f"spherical functions are supported ({', '.join(LIBRARY_TYPES)})"
+        )
+    have = _library_sizes(f[4], label)
+    want = _library_sizes(sizes, label) if sizes else have
+    if len(want) > len(have):
+        raise Start_Orbital_Error(f"basis label '{label}': the library has shells up to l={len(have) - 1} only")
+    body = []
+    for i in range(start + 1, len(lines)):
+        if lines[i].startswith("/"):
+            break
+        if lines[i].strip() and lines[i][0] not in "*!":
+            body.append(lines[i].replace(",", " "))
+    return _library_block(body[2:], have, want, f"{file} ({label.strip()})")
+
+
+def _library_record(body: List[str], pos: int, count: int, what: str, source: str):
+    # Molcas' Read_v (integral_util/inputil.f): a Fortran list-directed read, which skips the rest of its last line
+    words = []
+    while len(words) < count:
+        if pos >= len(body):
+            raise Start_Orbital_Error(f"{source}: the entry ends inside {what}")
+        words += body[pos].split()
+        pos   += 1
+    return words[:count], pos
+
+
+def _added_functions(exps: List[float], coef: ndarray) -> int:
+    # getbs.f, the loop over 212: library functions at the end of a shell that are one bare primitive count as added
+    # diffuse or polarization functions, unless the whole shell is like that. When a label asks for fewer functions than
+    # the library has, Molcas keeps those and leaves out the ones before them (Be.ANO-RCC-VQZP: d functions 1, 2 and 5).
+    # As there: the primitives in the order of descending exponents, a second 1 in a column ends that column uncounted,
+    # and a number other than 0 and 1 met before that ends the search
+    rows  = sorted(range(len(exps)), key=lambda p: -exps[p])
+    added = 0
+    for c in range(coef.shape[1] - 1, -1, -1):
+        ones = 0
+        for p in rows:
+            if coef[p, c] == 1.0:
+                ones += 1
+                if ones == 2:
+                    break
+            elif coef[p, c] != 0.0:
+                return 0 if added == coef.shape[1] else added
+        if ones < 2:
+            added += 1
+    return 0 if added == coef.shape[1] else added
+
+
+def _library_block(body: List[str], have: List[int], want: List[int], source: str):
+    pos, energies, fock = 0, False, False
+    if body and body[0].strip() == "Options":
+        words = [x.strip() for x in body]
+        if "EndOptions" not in words:
+            raise Start_Orbital_Error(f"{source}: no EndOptions")
+        pos      = words.index("EndOptions") + 1
+        options  = words[1:pos - 1]
+        fock     = "FockOperator" in options
+        energies = "OrbitalEnergies" in options or fock
+        if any(x not in ("OrbitalEnergies", "FockOperator") for x in options):
+            raise Start_Orbital_Error(f"{source}: options {options}")
+    if pos >= len(body):
+        raise Start_Orbital_Error(f"{source}: the entry is empty")
+    z      = _to_float(body[pos].split()[0])
+    pos   += 1
+    shells = []
+    if not (isfinite(z) and z >= 1.0 and z == int(z)):
+        raise Start_Orbital_Error(f"{source}: nuclear charge {z}")
+    for l in range(len(want)):
+        if pos >= len(body):
+            raise Start_Orbital_Error(f"{source}: the entry ends before shell l={l}")
+        dims    = body[pos].split()
+        pos    += 1
+        n_prim  = _whole(dims[0], source, f"shell l={l}")
+        if n_prim < 1 or (len(dims) > 1 and _INT.match(dims[1]) and int(dims[1]) != have[l]):
+            raise Start_Orbital_Error(f"{source}: shell l={l}: size line '{' '.join(dims)}', but the library label says {have[l]} functions")
+        if not 1 <= want[l] <= have[l]:
+            raise Start_Orbital_Error(
+                f"{source}: shell l={l}: {want[l]} functions asked for, the library has {have[l]}. Molcas adds bare "
+                f"primitives for more; that is not supported"
+            )
+        words, pos = _library_record(body, pos, n_prim, f"the exponents of shell l={l}", source)
+        exps       = [_to_float(words[k]) for k in range(n_prim)]
+        coef       = zeros((n_prim, have[l]))
+        for p in range(n_prim):
+            row, pos = _library_record(body, pos, have[l], f"row {p + 1} of the contraction matrix of shell l={l}", source)
+            for c in range(have[l]):
+                coef[p, c] = _to_float(row[c])
+        added = _added_functions(exps, coef) if want[l] < have[l] else 0
+        if added > want[l] or added > max(1, have[l] - want[l]):
+            raise Start_Orbital_Error(
+                f"{source}: shell l={l}: {want[l]} of {have[l]} functions asked for, and the last {added} are bare "
+                f"primitives, which Molcas moves over each other here (getbs.f); the basis would be wrong"
+            )
+        for j in range(1, added + 1):
+            coef[:, want[l] - j] = coef[:, have[l] - j]
+        if energies:
+            count = _whole(body[pos].split()[0], source, "the number of orbital energies") if pos < len(body) else 0
+            pos  += 1
+            for k in range(count if fock else min(count, 1)):
+                # Get_F: all on one line
+                if pos >= len(body) or len(body[pos].split()) < count:
+                    raise Start_Orbital_Error(f"{source}: shell l={l}: {count} orbital energies are needed on one line")
+                pos += 1
+        shells.append(Shell(_exponents(exps, l, False), coef[:, :want[l]], l))
+    return z, shells
+
+
 def _inline_block(block: List[str], i_basis: int, source):
     # the inline basis as parsing.format_basis_block writes it, record by record: 'Z l_max', then per shell
     # 'n_prim n_contracted', the exponents, one row of the contraction matrix per primitive; then one centre line,
@@ -1182,14 +1645,17 @@ def _inline_block(block: List[str], i_basis: int, source):
     j    = i_basis + 1
     while j < len(block) and not block[j].strip():
         j += 1
-    if j >= len(block) or "/inline" not in block[j].replace(" ", "").lower():
-        raise Start_Orbital_Error(f"{name}: the basis block is not an inline basis ('/ inline')")
+    if j >= len(block) or ("/" in block[j] and "/inline" not in block[j].replace(" ", "").lower()):
+        raise Start_Orbital_Error(f"{name}: the basis is neither an inline basis ('/ inline') nor a plain library label")
     end = j + 1
     while end < len(block) and not _is_basis_end(block[end]):
         end += 1
     if end >= len(block):
-        raise Start_Orbital_Error(f"{name}: no 'End of basis' after the inline basis")
-    body       = [block[k] for k in range(j + 1, end) if block[k].strip()]
+        raise Start_Orbital_Error(f"{name}: no 'End of basis' after the basis")
+    body = [block[k] for k in range(j + 1, end) if block[k].strip()]
+    if "/" not in block[j]:
+        z, shells = library_basis(block[j])
+        return z, shells, _centre(body, name)
     head, pos  = _basis_record(body, 0, 2, "the line 'nuclear charge, l_max'", source)
     z          = _to_float(head[0])
     l_max      = _whole(head[1], source, "l_max")
@@ -1211,10 +1677,11 @@ def _inline_block(block: List[str], i_basis: int, source):
             row, pos = _basis_record(body, pos, n_con, f"row {p + 1} of the contraction matrix of shell l={l}", source)
             for c in range(n_con):
                 coef[p, c] = _to_float(row[c])
-        if n_con != n_prim or not (coef == eye(n_prim)).all():
-            raise Start_Orbital_Error(f"{name}: shell l={l} is contracted; only uncontracted shells are supported")
-        shells.append(array(exps, dtype=float64))
-    rest = body[pos:]
+        shells.append(Shell(_exponents(exps, l, False) if n_prim else zeros(0), coef, l))
+    return z, shells, _centre(body[pos:], name)
+
+
+def _centre(rest: List[str], name: str):
     if len(rest) != 1 or len(rest[0].split()) != 4:
         if not rest:
             what = "no centre line"
@@ -1230,33 +1697,45 @@ def _inline_block(block: List[str], i_basis: int, source):
     xyz   = tuple(_to_float(words[c]) for c in range(1, 4))
     if not all(isfinite(v) for v in xyz):
         raise Start_Orbital_Error(f"{name}: centre '{rest[0].strip()}': a coordinate is not finite")
-    return z, shells, xyz
+    return xyz
 
 
-def _rasscf_block(source):
+def _rasscf_blocks(source) -> List[List[str]]:
     blocks = _module_blocks(_template_lines(source), ["RASSCF"])
     if not blocks:
         raise Start_Orbital_Error(f"{_name(source)}: no &RASSCF section")
-    return blocks[0], len(blocks)
+    return blocks
 
 
-def _rasscf(source):
-    # the one &RASSCF section and its keywords; a second &RASSCF section raises (it would start from the first
-    # one's orbitals), and so does any keyword outside ACCEPTED_RASSCF
-    block, count = _rasscf_block(source)
-    if count > 1:
-        raise Start_Orbital_Error(
-            f"{_name(source)}: {count} &RASSCF sections; the module reads one, and a later section would start from "
-            f"the orbitals of the one before"
-        )
-    return block, _rasscf_keys(block, source)
+def _rasscf(source, section: Optional[int] = None):
+    # one &RASSCF section and its keywords. With several sections (neutral, cation, anion for &GENANO) the caller
+    # names the one that reads the start file, counted from 0; without a name they raise, since a section
+    # without a FileOrb of its own starts from the orbitals of the one before
+    blocks = _rasscf_blocks(source)
+    if section is None:
+        if len(blocks) > 1:
+            raise Start_Orbital_Error(
+                f"{_name(source)}: {len(blocks)} &RASSCF sections and none chosen (job_section); a reference input has "
+                f"one, and write_projected_start takes the job's section whose FileOrb is the output file"
+            )
+        section = 0
+    if isinstance(section, bool) or not isinstance(section, int):
+        raise Start_Orbital_Error(f"{_name(source)}: &RASSCF section {section!r}: a whole number, counted from 0")
+    if not 0 <= section < len(blocks):
+        raise Start_Orbital_Error(f"{_name(source)}: &RASSCF section {section} asked for, the input has {len(blocks)}")
+    return blocks[section], _rasscf_keys(blocks[section], source)
 
 
-def rasscf_spaces(source, n_irreps: int) -> Dict[str, List[int]]:
+def rasscf_spaces(source, n_irreps: int, section: Optional[int] = None) -> Dict[str, List[int]]:
     # the orbital spaces of the job's &RASSCF section. Empty when it names none: RASSCF then takes the
     # spaces from the start file's #INDEX (proc_inp.f, iOrbData = 3); otherwise unnamed spaces are 0
-    block, keys = _rasscf(source)
+    block, keys = _rasscf(source, section)
     found       = {}
+    if n_irreps == 1 and "CHAR" in keys and "NACT" in keys and "INAC" not in keys:
+        raise Start_Orbital_Error(
+            f"{_name(source)}: Charge and Nactel without Inactive and without symmetry: RASSCF then derives the inactive "
+            f"orbitals itself (proc_inp.f); name Inactive"
+        )
     for key in SPACE_KEYWORDS:
         if key not in keys:
             continue
@@ -1301,11 +1780,11 @@ def _next_line(block: List[str], i: int, source) -> int:
     return j
 
 
-def read_state(source) -> Dict[str, object]:
+def read_state(source, section: Optional[int] = None) -> Dict[str, object]:
     # what the input says about the electronic state; None where the input does not say (a Molcas default)
     z, _        = _basis_data(source)
     n_irreps    = len(irrep_labels(read_symmetry(source)))
-    block, keys = _rasscf(source)
+    block, keys = _rasscf(source, section)
     state       = {"nuclear charge": z}
     state["spin"] = _one_int(block, keys, "SPIN", source)
     if state["spin"] is not None and state["spin"] < 1:
@@ -1368,13 +1847,13 @@ def _space_sums(spaces: Dict[str, List[int]]) -> Dict[str, int]:
     return {code: sum(spaces.get(code, [])) for code in OCCUPIED_TYPES}
 
 
-def _effective_state(source, spaces: Dict[str, List[int]], n_irreps: int) -> Dict[str, object]:
+def _effective_state(source, spaces: Dict[str, List[int]], n_irreps: int, section=None) -> Dict[str, object]:
     # the state RASSCF will solve for, from the input and the orbital spaces it will run with (rasscf/proc_inp.f
     # lines 1758-1820 for Nactel and Charge, 1840-1880 Spin, 2054-2075 state symmetry; rasscf_init.f for the
     # roots): a field the input leaves out takes the value Molcas derives, except Spin, which Molcas takes from
     # the runfile or guesses, so it must be given. The result is checked for consistency
-    raw         = read_state(source)
-    _, keys     = _rasscf(source)
+    raw         = read_state(source, section)
+    _, keys     = _rasscf(source, section)
     z           = raw["nuclear charge"]
     ze          = int(z + 0.5)
     s           = _space_sums(spaces)
@@ -1445,6 +1924,13 @@ def _effective_state(source, spaces: Dict[str, List[int]], n_irreps: int) -> Dic
         how["state symmetry"] = "derived (Molcas default)"
     roots = raw["roots"] if raw["roots"] is not None else (1, 1, (1,), ("1",))
     how["roots"] = "given" if raw["roots"] is not None else "default (CIRoot 1 1 1)"
+    if sum(s.get(code, 0) for code in "13") == 0:
+        n_csf = _csf_count(nact, spin2, [spaces["2"][g] for g in range(n_irreps)], sym - 1)
+        if max(max(roots[2]), roots[1]) > n_csf:
+            raise Start_Orbital_Error(
+                f"{name}: root {max(max(roots[2]), roots[1])} asked for (CIRoot), but {nact} electrons in the active orbitals {spaces['2']} have "
+                f"{n_csf} states of spin {raw['spin']} and symmetry {sym}"
+            )
     eff["charge"]           = charge
     eff["active electrons"] = (nact, nh1, ne3)
     eff["spin"]             = raw["spin"]
@@ -1455,14 +1941,17 @@ def _effective_state(source, spaces: Dict[str, List[int]], n_irreps: int) -> Dic
     return eff
 
 
-def _compare_states(reference_basis, new_basis, spaces: Dict[str, List[int]], n_irreps: int) -> List[str]:
-    # the state each input describes, as RASSCF will run it with the given orbital spaces (the reference's #INDEX,
-    # which both inputs' spaces were checked against); every field compared. The CIRoot search size (lroots) is
+def _compare_states(reference_basis, new_basis, spaces: Dict[str, List[int]], job_spaces: Dict[str, List[int]],
+                    n_irreps: int, section=None) -> List[str]:
+    # the state each input describes, as RASSCF will run it with the given orbital spaces (the reference's #INDEX
+    # and, for the job, the same without the orbitals cut); every field compared. The CIRoot search size (lroots) is
     # not compared: it does not change which roots are averaged with which weights
     if not (_is_input(reference_basis) and _is_input(new_basis)):
+        if _is_input(new_basis) and read_state(new_basis, section)["spin"] is not None:
+            _effective_state(new_basis, job_spaces, n_irreps, section)
         return ["not compared: the reference and the job must both be given as Molcas inputs"]
     states = {"reference": _effective_state(reference_basis, spaces, n_irreps),
-              "job":       _effective_state(new_basis, spaces, n_irreps)}
+              "job":       _effective_state(new_basis, job_spaces, n_irreps, section)}
     out    = []
     for who in states:
         e = states[who]
@@ -1484,7 +1973,22 @@ def _compare_states(reference_basis, new_basis, spaces: Dict[str, List[int]], n_
     return ["same state in both inputs (" + ", ".join(STATE_FIELDS) + ")"] + out
 
 
-def _job_spaces(new_basis, job_spaces, n_irreps: int):
+def _check_electrons(reference, reference_basis, spaces: Dict[str, List[int]], n_irreps: int):
+    # a RASSCF orbital file of another ion fits the same basis and spaces, but its occupation numbers add up to other
+    # electrons. Only for files of natural orbitals written by RASSCF itself; another state with as many electrons is not noticed
+    if not _is_input(reference_basis) or reference.occupations is None or not _NATURAL.search(reference.title):
+        return
+    have = sum(float(reference.occupations[g][k]) for g in range(n_irreps) for k in range(len(reference.type_index[g]))
+               if reference.type_index[g][k] in "123")
+    want = _effective_state(reference_basis, spaces, n_irreps)["active electrons"][0]
+    if abs(have - want) > 0.01:
+        raise Start_Orbital_Error(
+            f"{_name(reference_basis)}: the reference input has {want} active electrons, the active orbitals of the reference "
+            f"file hold {have:.4f} (#OCC): the file is from another calculation"
+        )
+
+
+def _job_spaces(new_basis, job_spaces, n_irreps: int, section=None):
     given = None
     if job_spaces is not None:
         given = {}
@@ -1503,7 +2007,7 @@ def _job_spaces(new_basis, job_spaces, n_irreps: int):
             given[code] = vals
         given = _complete_spaces(given, n_irreps)
     if _is_input(new_basis):
-        read = rasscf_spaces(new_basis, n_irreps)
+        read = rasscf_spaces(new_basis, n_irreps, section)
         if given is not None and given != read:
             raise Start_Orbital_Error(f"job_spaces {given} differ from the job input's &RASSCF ({read or 'no space keywords'})")
         return read, "the job input's &RASSCF"
@@ -1519,7 +2023,7 @@ def _count_message(label, l, k, r, w, have, rank, sv_min, noise) -> str:
     shape = f"{r} radial functions " + ("in" if r * w == k else "but not in") + f" all {w} components"
     return (
         f"irrep {label}: the new basis cannot hold the occupied orbitals of l={l}: {k} orbitals ({shape}) span only "
-        f"{rank} independent directions in its {have} l={l} primitives x {w} components (smallest singular value "
+        f"{rank} independent directions in its {have} l={l} functions x {w} components (smallest singular value "
         f"{sv_min:.1e}, rounding level {noise:.1e})"
     )
 
@@ -1535,13 +2039,25 @@ def _l_of(blocks, i: int) -> int:
     return blocks[i][0]
 
 
-def _rounding_level(X_l, S_l, C_l, Y_l, s, n_a_l) -> float:
+def _rounding_level(X_l, S_l, S_size, C_l, Y_l, s, n_a_l, n_inner, ref_shell, new_shell, l) -> float:
     # first-order rounding level of the projection Y_l = X_l^T S_l C_l of one l: the error bound of the two
-    # products, plus the error of X_l itself (S^(-1/2) has a relative condition of about kappa(S) = s_max/s_min)
+    # products, plus the error of X_l itself (S^(-1/2) has a relative condition of about kappa(S) = s_max/s_min).
+    # S_size holds the sums of absolute terms of S_l and n_inner the lengths of the sums inside it: |S_l| and 0 for
+    # uncontracted shells, more where contraction coefficients of both signs cancel. The same cancellation is in the
+    # norm of the contracted functions and in their overlap matrix, so for a contracted new shell its s_max is the
+    # norm of the sums of absolute terms. The norm of a contracted reference function is off by a relative amount of
+    # that kind too, which scales its row of the coefficients (and can turn a projection of 0 into one above 0)
     n_b_l = X_l.shape[0]
-    prod  = float(norm(np_abs(X_l.T) @ np_abs(S_l) @ np_abs(C_l), 2)) if C_l.size else 0.0
+    prod  = float(norm(np_abs(X_l.T) @ S_size @ np_abs(C_l), 2)) if C_l.size else 0.0
     y     = float(norm(Y_l, 2)) if Y_l.size else 0.0
-    return EPS * ((n_a_l + n_b_l) * prod + n_b_l * float(s[-1] / s[0]) * y)
+    if new_shell.contracted:
+        own = (n_b_l + 2 * new_shell.n_primitives) * float(norm(_shell_overlap_size(new_shell, new_shell, l), 2)) / float(s[0])
+    else:
+        own = n_b_l * float(s[-1] / s[0])
+    if ref_shell.contracted and C_l.size:
+        off   = 2 * ref_shell.n_primitives * float(norm(_shell_overlap_size(ref_shell, ref_shell, l), 2))
+        prod += off / (n_a_l + n_b_l + n_inner) * float(norm(np_abs(X_l.T) @ np_abs(S_l) @ np_abs(C_l), 2))
+    return EPS * ((n_a_l + n_b_l + n_inner) * prod + own * y)
 
 
 def _space_part(Yk, Ph, noise, label, code, l):
@@ -1565,6 +2081,136 @@ def _space_part(Yk, Ph, noise, label, code, l):
     return Z, sv
 
 
+def _occupied_spaces(Y, noise, spaces, main, ls, blocks, label, pure):
+    # the occupied orbitals in S-orthonormal coordinates, and the smallest singular value of every space. Each space in
+    # Molcas' order and, for a reference with pure l, each l on its own: the earlier spaces (of that l) taken out, then
+    # Lowdin. The start stays exactly l-pure, and Psi_k = X P Q^T. A reference that mixes l takes the whole projection,
+    # with one rounding level from all l
+    n_occ    = len(spaces)
+    Phi      = zeros((Y.shape[0], n_occ))
+    smallest = {}
+    level    = float(sqrt(sum(noise[l] ** 2 for l in noise))) if noise else 0.0
+    done     = []
+    for code in OCCUPIED_TYPES:
+        in_k = [k for k in range(n_occ) if spaces[k] == code]
+        if not in_k:
+            continue
+        if pure:
+            low = []
+            for l in ls:
+                cols = [k for k in in_k if main[k] == l]
+                if not cols:
+                    continue
+                rows  = _rows(blocks, l)
+                prev  = [k for k in done if main[k] == l]
+                Z, sv = _space_part(Y[ix_(rows, cols)], Phi[ix_(rows, prev)], noise[l], label, code, l)
+                Phi[ix_(rows, cols)] = Z
+                low.append(float(sv[-1]))
+            smallest[code] = min(low)
+        else:
+            Z, sv          = _space_part(Y[:, in_k], Phi[:, done], level, label, code, None)
+            Phi[:, in_k]   = Z
+            smallest[code] = float(sv[-1])
+        done += in_k
+    return Phi, smallest
+
+
+def _energy_projection(X_l, XtS_l, S_l, T_l, S_ba, T_ba, S_size, M_size, R_size, ref_norm, C_l, inner: int,
+                       noise: float):
+    # one l: the coefficients D that make <d|1 + T|d> smallest for d = phi - sum_b chi_b D_b, so M D = R C with
+    # M = (S + T)_BB and R = (S + T)_BA. Returned in the S-orthonormal coordinates X^-1 D = X^T S D, with the rounding
+    # level of these. With M scaled to a unit diagonal and z = M^-1 r the first-order error is
+    # dz = M^-1 (dr - dM z); dr and dM scale with the sums of absolute terms (R_size, M_size), taken before contraction
+    # coefficients of both signs cancel; inner is the length of those sums. ref_norm: the sums of absolute terms in the
+    # norm of each reference function, whose error scales a column of R. None if M itself is lost in its rounding
+    count  = len(S_l) + C_l.shape[0] + inner
+    M      = S_l + T_l
+    if not (diag(M) > 0.0).all():
+        return None, noise
+    d      = 1.0 / sqrt(diag(M))
+    lam, U = eigh(d[:, None] * M * d[None, :])
+    dM     = EPS * count * float(norm(d[:, None] * M_size * d[None, :], 2))
+    if not lam[0] > 2.0 * dM:
+        return None, noise
+    z      = U @ ((U.T @ ((d[:, None] * (S_ba + T_ba)) @ C_l)) / lam[:, None])
+    back   = XtS_l * d[None, :]
+    dr     = EPS * count * float(norm((d[:, None] * R_size) @ np_abs(C_l), 2))
+    dr    += EPS * inner * float(norm((d[:, None] * np_abs(S_ba + T_ba)) @ (ref_norm[:, None] * np_abs(C_l)), 2))
+    dback  = EPS * count * float(norm(np_abs(X_l.T) @ (S_size * d[None, :]), 2))
+    size   = float(norm(z, 2))
+    return back @ z, noise + float(norm(back, 2)) * (dr + dM * size) / float(lam[0]) + dback * size
+
+
+UNDIVIDED = "the overlap does not divide the energy-weighted space into the orbital spaces clearly above its rounding level"
+
+
+def _energy_spaces(Y_e, lev, Y, noise, spaces, main, ls, blocks, label, pure):
+    # the energy weighting (Y_e) chooses the space of all occupied orbitals, the overlap (Y) how it is divided into
+    # inactive and active: RASSCF does not correct the division where an active orbital keeps 2 electrons, and CASPT2
+    # depends on it. Returns the orbitals, or None and the reason. An error lev in Y_e tilts its space by lev over its
+    # smallest singular value; ENERGY_MARGIN times that is the level the division must exceed. The division takes one space after the
+    # other out of the next, which multiplies the error by 1 / (smallest singular value of all of them together), so that one
+    # must be above the level too, not only each remainder
+    n_occ = len(spaces)
+    Q     = zeros((Y.shape[0], n_occ))
+    tilt  = {}
+    parts = [([l], _rows(blocks, l), [k for k in range(n_occ) if main[k] == l]) for l in lev] if pure else \
+            [(list(lev), list(range(Y.shape[0])), list(range(n_occ)))]
+    for in_l, rows, cols in parts:
+        if not cols:
+            continue
+        P, sv, _ = svd(Y_e[ix_(rows, cols)], full_matrices=False)
+        level    = float(sqrt(sum(lev[l] ** 2 for l in in_l)))
+        plain    = float(sqrt(sum(noise[l] ** 2 for l in in_l)))
+        if not sv[-1] > ENERGY_MARGIN * level:
+            return None, f"the energy-weighted orbitals are not at least {ENERGY_MARGIN:.0f} times above their rounding level"
+        Q[ix_(rows, cols)] = P
+        for l in in_l:
+            tilt[l] = ENERGY_MARGIN * (plain + 2.0 * level / float(sv[-1]) * float(norm(Y[ix_(rows, cols)], 2))) / sqrt(len(in_l))
+        if not svd(P.T @ Y[ix_(rows, cols)], compute_uv=False)[-1] > sqrt(sum(tilt[l] ** 2 for l in in_l)):
+            return None, UNDIVIDED
+    try:
+        return _occupied_spaces(Q @ (Q.T @ Y), tilt, spaces, main, ls, blocks, label, pure)[0], ""
+    except Start_Orbital_Error:
+        return None, UNDIVIDED
+
+
+def _makeup_change(W_cmp, W_new, blocks_a, blocks_b, order, types):
+    # the largest change of an orbital's weight in one l, and where
+    all_l  = sorted(set(blocks_a[i][0] for i in range(len(blocks_a))) | set(blocks_b[i][0] for i in range(len(blocks_b))))
+    change = 0.0
+    worst  = ""
+    for k in range(len(order)):
+        for i in range(len(all_l)):
+            wa = 0.0
+            wb = 0.0
+            for j in range(len(blocks_a)):
+                if blocks_a[j][0] == all_l[i]:
+                    wa = float(W_cmp[k, j])
+            for j in range(len(blocks_b)):
+                if blocks_b[j][0] == all_l[i]:
+                    wb = float(W_new[k, j])
+            if abs(wa - wb) > change:
+                change = abs(wa - wb)
+                worst  = f"reference orbital {order[k] + 1} ('{types[order[k]]}'), l={all_l[i]}: {wa:.6f} -> {wb:.6f}"
+    return change, worst
+
+
+def _cut_orbitals(C_ref: ndarray, types: str, shells_a, blocks_a, n_a: int, blocks_b):
+    # the occupied reference orbitals that lie wholly (to PURE_TOL) in l shells the new basis does not have. No
+    # start orbital can come from them, so they are left out and the job's spaces must be smaller by them
+    have = [blocks_b[i][0] for i in range(len(blocks_b))]
+    gone = [i for i in range(len(blocks_a)) if blocks_a[i][0] not in have]
+    if not gone:
+        return []
+    out = []
+    W   = _l_weights(C_ref, _irrep_matrix(shells_a, blocks_a, n_a, shells_a, blocks_a, n_a, shell_overlap), blocks_a)
+    for k in range(len(types)):
+        if types[k] in OCCUPIED_TYPES and W[k, gone].sum() >= (1.0 - PURE_TOL) * W[k].sum() > 0.0:
+            out.append((k, types[k], blocks_a[int(W[k].argmax())][0]))
+    return out
+
+
 def _default_symmetry(*bases) -> str:
     for k in range(len(bases)):
         if _is_input(bases[k]):
@@ -1579,55 +2225,86 @@ def project_start_orbitals(
     symmetry: Optional[str] = None,
     *,
     job_spaces: Optional[Dict[str, List[int]]] = None,
+    job_section: Optional[int] = None,
     ortho_tol: float        = 1.0e-6,
     ref_ortho_tol: float    = 1.0e-6,
     makeup_tol: float       = 1.0e-2,
     title: Optional[str]    = None,
+    weighting: str          = "overlap",
 ):
+    # weighting: what "closest to the reference orbital" means. "overlap": the smallest <d|d> of the difference d (version
+    # 6). "energy": the smallest <d|1 + T|d>, T the kinetic energy, which weighs the region near the nucleus more, for the
+    # space of all occupied orbitals together; how that space is divided into them follows from the overlap
     # a failure of a numpy routine (on non-finite numbers, say) is reported like every other refusal; these named
     # exceptions only, not every possible error
     try:
-        return _project_start_orbitals(reference, reference_basis, new_basis, symmetry, job_spaces, ortho_tol,
-                                       ref_ortho_tol, makeup_tol, title)
+        return _project_start_orbitals(reference, reference_basis, new_basis, symmetry, job_spaces, job_section,
+                                       ortho_tol, ref_ortho_tol, makeup_tol, title, weighting)
     except (LinAlgError, ZeroDivisionError, OverflowError, FloatingPointError) as e:
         raise Start_Orbital_Error(f"numerical failure while projecting: {type(e).__name__}: {e}") from e
 
 
-def _project_start_orbitals(reference, reference_basis, new_basis, symmetry, job_spaces, ortho_tol, ref_ortho_tol,
-                            makeup_tol, title):
+def _project_start_orbitals(reference, reference_basis, new_basis, symmetry, job_spaces, job_section, ortho_tol,
+                            ref_ortho_tol, makeup_tol, title, weighting):
+    if weighting not in WEIGHTINGS:
+        raise Start_Orbital_Error(f"weighting '{weighting}': one of {', '.join(WEIGHTINGS)} is needed")
     if symmetry is None:
         symmetry = _default_symmetry(new_basis, reference_basis)
     labels = irrep_labels(symmetry)
     for b in (reference_basis, new_basis):
         if _is_input(b) and irrep_labels(read_symmetry(b)) != labels:
             raise Start_Orbital_Error(f"{_name(b)}: symmetry '{read_symmetry(b)}' differs from '{symmetry}'")
-    shells_a             = shell_exponents(reference_basis)
-    shells_b             = shell_exponents(new_basis)
+    shells_a             = basis_shells(reference_basis)
+    shells_b             = basis_shells(new_basis)
     _, blocks_a, sizes_a = irrep_layout(shells_a, symmetry)
     _, blocks_b, sizes_b = irrep_layout(shells_b, symmetry)
 
     if reference.n_sym != len(labels) or list(reference.n_bas) != sizes_a:
         raise Start_Orbital_Error(
             f"reference file has nBas {reference.n_bas}, the reference basis with symmetry '{symmetry}' "
-            f"gives {sizes_a}: wrong basis, wrong symmetry or a contracted/Cartesian basis"
+            f"gives {sizes_a}: wrong basis, wrong contraction, wrong symmetry or a Cartesian basis"
         )
     if reference.type_index is None:
         raise Start_Orbital_Error("reference file has no #INDEX section: cannot tell occupied from virtual orbitals")
 
     quality           = Projection_Quality(labels)
-    job_spaces, where = _job_spaces(new_basis, job_spaces, len(labels))
+    if reference.occupations is not None and "RASSCF canonical orbitals" not in reference.title:
+        # OutOrbitals Canonical: RASSCF writes 1.0 for every orbital (write_orbital_files.f)
+        quality.occupations = [zeros(0) for _ in range(len(labels))]
+    names             = []
+    both              = [("reference", shells_a), ("job", shells_b)]
+    for k in range(len(both)):
+        for l in range(len(both[k][1])):
+            if both[k][1][l].contracted:
+                names.append(f"{both[k][0]} l={l} {both[k][1][l].n_primitives} -> {len(both[k][1][l])}")
+    quality.contracted = ", ".join(names)
+    job_spaces, where = _job_spaces(new_basis, job_spaces, len(labels), job_section)
+    cut               = [_cut_orbitals(reference.coefficients[g], reference.type_index[g], shells_a, blocks_a[g],
+                                       sizes_a[g], blocks_b[g]) for g in range(len(labels))]
+    cut_text          = ", ".join(f"{cut[g][k][1]} l={cut[g][k][2]} (orbital {cut[g][k][0] + 1} of {labels[g]})"
+                                  for g in range(len(labels)) for k in range(len(cut[g])))
+    kept_spaces       = {}
+    for code in OCCUPIED_TYPES:
+        kept_spaces[code] = [reference.type_index[g].count(code) - len([1 for k in range(len(cut[g])) if cut[g][k][1] == code])
+                             for g in range(len(labels))]
     if job_spaces:
         bad = []
         for code in OCCUPIED_TYPES:
-            ref_counts = [reference.type_index[g].count(code) for g in range(len(labels))]
-            if ref_counts != job_spaces[code]:
-                bad.append(f"'{code}' reference {ref_counts}, job {job_spaces[code]}")
+            if kept_spaces[code] != job_spaces[code]:
+                bad.append(f"'{code}' reference {kept_spaces[code]}, job {job_spaces[code]}")
         if bad:
             raise Start_Orbital_Error(
                 "the job's &RASSCF orbital spaces differ from the reference's #INDEX, and RASSCF takes the start "
                 "orbitals by position: " + "; ".join(bad)
+                + (f". The new basis lacks the shell of these occupied reference orbitals, which are not counted: "
+                   f"{cut_text}" if cut_text else "")
             )
         quality.spaces_source = where + ", checked against the reference"
+    elif cut_text:
+        raise Start_Orbital_Error(
+            f"the new basis lacks the shell of these occupied reference orbitals: {cut_text}. The job is then another "
+            f"calculation than the reference, so it must name its own Inactive and Ras2; {where} names none"
+        )
     else:
         quality.spaces_source = "none in " + where + ": RASSCF reads them from the file's #INDEX (the reference's)"
     ref_spaces = {code: [reference.type_index[g].count(code) for g in range(len(labels))] for code in OCCUPIED_TYPES}
@@ -1642,17 +2319,19 @@ def _project_start_orbitals(reference, reference_basis, new_basis, symmetry, job
                     f"{_name(reference_basis)}: the reference input's &RASSCF orbital spaces differ from the reference "
                     f"orbital file's #INDEX (wrong file for this input?): " + "; ".join(bad)
                 )
-    quality.state = _compare_states(reference_basis, new_basis, ref_spaces, len(labels))
+    _check_electrons(reference, reference_basis, ref_spaces, len(labels))
+    quality.state = _compare_states(reference_basis, new_basis, ref_spaces, kept_spaces, len(labels), job_section)
 
     new_C   = []
     new_occ = []
     new_typ = []
     for g in range(len(labels)):
         n_a, n_b = sizes_a[g], sizes_b[g]
-        S_aa     = _irrep_matrix(shells_a, blocks_a[g], n_a, shells_a, blocks_a[g], n_a, radial_overlap)
-        S_bb     = _irrep_matrix(shells_b, blocks_b[g], n_b, shells_b, blocks_b[g], n_b, radial_overlap)
-        S_ba     = _irrep_matrix(shells_b, blocks_b[g], n_b, shells_a, blocks_a[g], n_a, radial_overlap)
-        T_bb     = _irrep_matrix(shells_b, blocks_b[g], n_b, shells_b, blocks_b[g], n_b, radial_kinetic)
+        S_aa     = _irrep_matrix(shells_a, blocks_a[g], n_a, shells_a, blocks_a[g], n_a, shell_overlap)
+        S_bb     = _irrep_matrix(shells_b, blocks_b[g], n_b, shells_b, blocks_b[g], n_b, shell_overlap)
+        S_ba     = _irrep_matrix(shells_b, blocks_b[g], n_b, shells_a, blocks_a[g], n_a, shell_overlap)
+        S_size   = _irrep_matrix(shells_b, blocks_b[g], n_b, shells_a, blocks_a[g], n_a, _shell_overlap_size)
+        T_bb     = _irrep_matrix(shells_b, blocks_b[g], n_b, shells_b, blocks_b[g], n_b, shell_kinetic)
         C_ref    = reference.coefficients[g]
         types    = reference.type_index[g]
         occ_ref  = reference.occupations[g] if reference.occupations is not None else zeros(len(types))
@@ -1665,10 +2344,15 @@ def _project_start_orbitals(reference, reference_basis, new_basis, symmetry, job
                 f"(max |C'SC - 1| = {ref_err:.2e}); the basis does not match the orbital file"
             )
 
+        if quality.occupations is not None:
+            quality.cut_occupation[g] = float(sum(occ_ref[cut[g][k][0]] for k in range(len(cut[g]))))
+        quality.cut_orbitals[g] = [(cut[g][k][0] + 1, cut[g][k][1], cut[g][k][2]) for k in range(len(cut[g]))]
+
+        left  = [cut[g][k][0] for k in range(len(cut[g]))]
         order = []
         for c in range(len(OCCUPIED_TYPES)):
             for i in range(len(types)):
-                if types[i] == OCCUPIED_TYPES[c]:
+                if types[i] == OCCUPIED_TYPES[c] and i not in left:
                     order.append(i)
         n_occ = len(order)
         if n_occ > n_b:
@@ -1719,7 +2403,9 @@ def _project_start_orbitals(reference, reference_basis, new_basis, symmetry, job
                 continue
             s, _     = _radial_metric(shells_b[l], l)
             Y_l      = X[ix_(rows_b, rows_b)].T @ S_ba[ix_(rows_b, rows_a)] @ C_occ[ix_(rows_a, cols)]
-            noise[l] = _rounding_level(X[ix_(rows_b, rows_b)], S_ba[ix_(rows_b, rows_a)], C_occ[ix_(rows_a, cols)], Y_l, s, len(rows_a))
+            inner    = shells_a[l].n_primitives * shells_a[l].contracted + shells_b[l].n_primitives * shells_b[l].contracted
+            noise[l] = _rounding_level(X[ix_(rows_b, rows_b)], S_ba[ix_(rows_b, rows_a)], S_size[ix_(rows_b, rows_a)], C_occ[ix_(rows_a, cols)], Y_l, s,
+                                       len(rows_a), inner, shells_a[l], shells_b[l], l)
             Y[ix_(rows_b, cols)] = Y_l
         held                  = (Y * Y).sum(axis=0)
         quality.rank_noise[g] = noise
@@ -1736,7 +2422,6 @@ def _project_start_orbitals(reference, reference_basis, new_basis, symmetry, job
                         other += float(W_ref[k, j])
                 quality.offl_removed[g] = max(quality.offl_removed[g], other / float(W_ref[k].sum()))
 
-        Phi = zeros((n_b, n_occ))
         if pure:
             # each l must hold its own occupied orbitals, whatever their m
             for i in range(len(ls)):
@@ -1753,40 +2438,64 @@ def _project_start_orbitals(reference, reference_basis, new_basis, symmetry, job
                     sv_min = float(sv[-1]) if len(sv) == len(cols) else 0.0
                     raise Start_Orbital_Error(_count_message(labels[g], l, len(cols), r, 2 * l + 1, len(rows) // (2 * l + 1),
                                                              rank, sv_min, noise[l]))
-            # each space in Molcas' order and, inside it, each l on its own: the earlier spaces of that l taken
-            # out, then Lowdin. The start stays exactly l-pure, and Psi_k = X P Q^T as before
-            done = []
-            for c in range(len(OCCUPIED_TYPES)):
-                code  = OCCUPIED_TYPES[c]
-                in_k  = [k for k in range(n_occ) if types[order[k]] == code]
-                if not in_k:
-                    continue
-                smallest = None
-                for i in range(len(ls)):
-                    l    = ls[i]
-                    cols = [k for k in in_k if main[k] == l]
-                    if not cols:
-                        continue
-                    rows  = _rows(blocks_b[g], l)
-                    prev  = [k for k in done if main[k] == l]
-                    Z, sv = _space_part(Y[ix_(rows, cols)], Phi[ix_(rows, prev)], noise[l], labels[g], code, l)
-                    Phi[ix_(rows, cols)] = Z
-                    smallest = float(sv[-1]) if smallest is None else min(smallest, float(sv[-1]))
-                quality.block_held[g][code] = smallest ** 2
-                done += in_k
-        else:
-            # a reference that mixes l: the whole projection, with one rounding level from all l
-            level = float(sqrt(sum(noise[l] ** 2 for l in noise))) if noise else 0.0
-            done  = []
-            for c in range(len(OCCUPIED_TYPES)):
-                code = OCCUPIED_TYPES[c]
-                in_k = [k for k in range(n_occ) if types[order[k]] == code]
-                if not in_k:
-                    continue
-                Z, sv = _space_part(Y[:, in_k], Phi[:, done], level, labels[g], code, None)
-                Phi[:, in_k] = Z
-                quality.block_held[g][code] = float(sv[-1] ** 2)
-                done += in_k
+        elif n_occ:
+            # a reference that mixes l: all occupied orbitals together, for the same reason
+            level = float(sqrt(sum(noise[l] ** 2 for l in noise)))
+            sv    = svd(Y, compute_uv=False)
+            if not sv[-1] > level:
+                raise Start_Orbital_Error(
+                    f"irrep {labels[g]}: the {n_occ} occupied orbitals of the reference, projected onto the new basis, span only "
+                    f"{int((sv > level).sum())} independent directions (smallest singular value {sv[-1]:.1e}, rounding level "
+                    f"{level:.1e}): the new basis cannot hold them"
+                )
+        spaces = [types[order[k]] for k in range(n_occ)]
+        Phi, smallest         = _occupied_spaces(Y, noise, spaces, main, ls, blocks_b[g], labels[g], pure)
+        quality.block_held[g] = {code: smallest[code] ** 2 for code in smallest}
+        quality.weighting[g]  = "overlap"
+        # l shells the new basis lacks are cut, so the reference weights are taken over the l it has
+        have  = [i for i in range(len(blocks_a[g])) if _rows(blocks_b[g], blocks_a[g][i][0])]
+        W_cmp = W_ref
+        if n_occ and len(have) < len(blocks_a[g]):
+            kept                  = W_ref[:, have].sum(axis=1)
+            quality.cut_weight[g] = float((1.0 - kept / W_ref.sum(axis=1)).max())
+            W_cmp                 = W_ref / kept[:, None]
+            for i in range(len(blocks_a[g])):
+                if i not in have:
+                    W_cmp[:, i] = 0.0
+        if weighting == "energy" and n_occ:
+            # the plain projection exists, so there is a start; it stays wherever the energy-weighted one is not resolved
+            # or does not pass the same checks, and the report says so
+            T_ba   = _irrep_matrix(shells_b, blocks_b[g], n_b, shells_a, blocks_a[g], n_a, shell_kinetic)
+            M_size = _irrep_matrix(shells_b, blocks_b[g], n_b, shells_b, blocks_b[g], n_b, _shell_energy_size)
+            R_size = _irrep_matrix(shells_b, blocks_b[g], n_b, shells_a, blocks_a[g], n_a, _shell_energy_size)
+            B_size = _irrep_matrix(shells_b, blocks_b[g], n_b, shells_b, blocks_b[g], n_b, _shell_overlap_size)
+            Y_e    = zeros((n_b, n_occ))
+            lev    = {}
+            why    = ""
+            for l in noise:
+                cols        = [k for k in range(n_occ) if main[k] == l] if pure else list(range(n_occ))
+                rows_a      = _rows(blocks_a[g], l)
+                rows_b      = _rows(blocks_b[g], l)
+                bb, ba      = ix_(rows_b, rows_b), ix_(rows_b, rows_a)
+                inner       = 2 * shells_a[l].n_primitives * shells_a[l].contracted + 2 * shells_b[l].n_primitives * shells_b[l].contracted
+                ref_norm    = kron(ones(2 * l + 1), diag(_shell_overlap_size(shells_a[l], shells_a[l], l)))
+                Y_l, lev[l] = _energy_projection(X[bb], XtS[bb], S_bb[bb], T_bb[bb], S_ba[ba], T_ba[ba], B_size[bb], M_size[bb], R_size[ba],
+                                                 ref_norm, C_occ[ix_(rows_a, cols)], inner, noise[l])
+                if Y_l is None:
+                    why = f"the matrix 1 + T of the l={l} functions is lost in its rounding errors"
+                    break
+                Y_e[ix_(rows_b, cols)] = Y_l
+            if not why:
+                Phi_e, why = _energy_spaces(Y_e, lev, Y, noise, spaces, main, ls, blocks_b[g], labels[g], pure)
+            if not why:
+                change, worst = _makeup_change(W_cmp, _l_weights(X @ Phi_e, S_bb, blocks_b[g]), blocks_a[g], blocks_b[g], order, types)
+                if not change <= makeup_tol:
+                    why = f"the energy-weighted orbitals change the l make-up ({worst})"
+            if why:
+                quality.weighting[g] = f"overlap, not energy: {why}"
+            else:
+                quality.weighting[g] = "energy"
+                Phi                  = Phi_e
         Psi = X @ Phi
 
         V, rule, unique           = _virtuals(Phi, Psi, shells_b, blocks_b[g], n_b, S_bb, T_bb, X)
@@ -1804,23 +2513,7 @@ def _project_start_orbitals(reference, reference_basis, new_basis, symmetry, job
 
         # each written orbital against the reference orbital it came from: its weight in every l
         W_new  = _l_weights(C_new[:, :n_occ], S_bb, blocks_b[g]) if n_occ else zeros((0, len(blocks_b[g])))
-        all_l  = sorted(set(_l_of(blocks_a[g], i) for i in range(len(blocks_a[g])))
-                        | set(_l_of(blocks_b[g], i) for i in range(len(blocks_b[g]))))
-        change = 0.0
-        worst  = ""
-        for k in range(n_occ):
-            for i in range(len(all_l)):
-                wa = 0.0
-                wb = 0.0
-                for j in range(len(blocks_a[g])):
-                    if blocks_a[g][j][0] == all_l[i]:
-                        wa = float(W_ref[k, j])
-                for j in range(len(blocks_b[g])):
-                    if blocks_b[g][j][0] == all_l[i]:
-                        wb = float(W_new[k, j])
-                if abs(wa - wb) > change:
-                    change = abs(wa - wb)
-                    worst  = f"reference orbital {order[k] + 1} ('{types[order[k]]}'), l={all_l[i]}: {wa:.6f} -> {wb:.6f}"
+        change, worst = _makeup_change(W_cmp, W_new, blocks_a[g], blocks_b[g], order, types)
         quality.makeup_change[g] = change
         if not change <= makeup_tol:
             raise Start_Orbital_Error(
@@ -1833,10 +2526,13 @@ def _project_start_orbitals(reference, reference_basis, new_basis, symmetry, job
         quality.held[g]      = held
         quality.l_weights[g] = W_new
         quality.l_values[g]  = [blocks_b[g][i][0] for i in range(len(blocks_b[g]))]
+        quality.n_functions[g] = {l: len(_rows(blocks_b[g], l)) for l in quality.l_values[g]}
 
         occ = zeros(n_b)
         for k in range(n_occ):
             occ[k] = occ_ref[order[k]]
+        if quality.occupations is not None:
+            quality.occupations[g] = occ[:n_occ]
         new_C.append(C_new)
         new_occ.append(occ)
         new_typ.append(quality.types[g] + "s" * (n_b - n_occ))
@@ -1849,7 +2545,7 @@ def _project_start_orbitals(reference, reference_basis, new_basis, symmetry, job
 def space_makeup(orb: Orbital_File, basis, symmetry: Optional[str] = None) -> List[dict]:
     if symmetry is None:
         symmetry = _default_symmetry(basis)
-    shells               = shell_exponents(basis)
+    shells               = basis_shells(basis)
     labels, blocks, size = irrep_layout(shells, symmetry)
     if orb.n_sym != len(labels) or list(orb.n_bas) != size:
         raise Start_Orbital_Error(f"orbital file nBas {orb.n_bas} does not match the basis layout {size}")
@@ -1857,7 +2553,7 @@ def space_makeup(orb: Orbital_File, basis, symmetry: Optional[str] = None) -> Li
         raise Start_Orbital_Error("orbital file has no #INDEX section")
     out = []
     for g in range(len(labels)):
-        S     = _irrep_matrix(shells, blocks[g], size[g], shells, blocks[g], size[g], radial_overlap)
+        S     = _irrep_matrix(shells, blocks[g], size[g], shells, blocks[g], size[g], shell_overlap)
         t     = orb.type_index[g]
         spans = {}
         for c in range(len(OCCUPIED_TYPES)):
@@ -1895,6 +2591,49 @@ def check_makeup(final: Orbital_File, new_basis, reference: Orbital_File, refere
     return bad
 
 
+def space_overlaps(orb_a: Orbital_File, basis_a, orb_b: Orbital_File, basis_b, symmetry: Optional[str] = None) -> List[dict]:
+    # how far each occupied space of one wavefunction is the same as in another, whatever their bases: per irrep and
+    # space the squared singular values of C_A^T S_AB C_B (the squared cosines of the principal angles), smallest
+    # last. 1 is the same direction; the number of values is the smaller of the two spaces. 'fi123' is the whole
+    # occupied space
+    if symmetry is None:
+        symmetry = _default_symmetry(basis_a, basis_b)
+    given  = [basis_a, basis_b]
+    for k in range(2):
+        if _is_input(given[k]) and irrep_labels(read_symmetry(given[k])) != irrep_labels(symmetry):
+            raise Start_Orbital_Error(f"{_name(given[k])}: symmetry '{read_symmetry(given[k])}' differs from '{symmetry}'")
+    bases  = [basis_shells(basis_a), basis_shells(basis_b)]
+    orbs   = [orb_a, orb_b]
+    layout = [irrep_layout(bases[k], symmetry) for k in range(2)]
+    labels = layout[0][0]
+    for k in range(2):
+        if orbs[k].n_sym != len(labels) or list(orbs[k].n_bas) != layout[k][2]:
+            raise Start_Orbital_Error(f"orbital file nBas {orbs[k].n_bas} does not match the basis layout {layout[k][2]}")
+        if orbs[k].type_index is None:
+            raise Start_Orbital_Error("orbital file has no #INDEX section")
+        for g in range(len(labels)):
+            C   = orbs[k].coefficients[g]
+            S   = _irrep_matrix(bases[k], layout[k][1][g], layout[k][2][g], bases[k], layout[k][1][g], layout[k][2][g], shell_overlap)
+            err = float(np_abs(C.T @ S @ C - eye(C.shape[1])).max()) if C.shape[1] else 0.0
+            if not err <= 1.0e-6:
+                raise Start_Orbital_Error(f"irrep {labels[g]}: the orbitals of the {('first', 'second')[k]} file are not orthonormal "
+                                          f"in its basis (max |C'SC - 1| = {err:.1e}); the basis does not match the file")
+    out = []
+    for g in range(len(labels)):
+        S     = _irrep_matrix(bases[0], layout[0][1][g], layout[0][2][g], bases[1], layout[1][1][g], layout[1][2][g], shell_overlap)
+        found = {}
+        for code in list(OCCUPIED_TYPES) + [OCCUPIED_TYPES]:
+            cols = [[i for i in range(len(orbs[k].type_index[g])) if orbs[k].type_index[g][i] in code] for k in range(2)]
+            if cols[0] and cols[1]:
+                M = orbs[0].coefficients[g][:, cols[0]].T @ S @ orbs[1].coefficients[g][:, cols[1]]
+                try:
+                    found[code] = svd(M, compute_uv=False) ** 2
+                except LinAlgError as e:
+                    raise Start_Orbital_Error(f"irrep {labels[g]}: numerical failure in space_overlaps: {e}") from e
+        out.append(found)
+    return out
+
+
 def write_projected_start(
     reference_orbital_file,
     reference_basis,
@@ -1913,7 +2652,7 @@ def write_projected_start(
     _output_step(out, lambda: _clear_output(out, [reference_orbital_file, reference_basis, new_basis]))
     ref = read_orbital_file(reference_orbital_file)
     if _is_input(new_basis):
-        _check_job_reads(new_basis, out)
+        kwargs["job_section"] = _check_job_reads(new_basis, out, kwargs.get("job_section"))
     orb, qual = project_start_orbitals(ref, reference_basis, new_basis, symmetry, **kwargs)
     text      = _orbital_text(orb)
     _output_step(out, lambda: _publish(out, text))
@@ -1949,33 +2688,107 @@ def _clear_output(out: Path, inputs):
 
 
 def _publish(out: Path, text: str):
-    fd, tmp = tempfile.mkstemp(prefix="." + out.name + ".", suffix=".tmp", dir=out.parent)
+    # os.open with O_EXCL applies the umask itself; reading the umask would mean setting it, for all threads of the process
+    tmp = out.parent / f".{out.name}.{uuid4().hex}.tmp"
+    fd  = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
     try:
-        mask = os.umask(0o022)
-        os.umask(mask)
-        os.fchmod(fd, 0o666 & ~mask)
         with os.fdopen(fd, "w") as f:
-            fd = None
             f.write(text)
         os.replace(tmp, out)
     except BaseException:
-        if fd is not None:
-            os.close(fd)
         if os.path.lexists(tmp):
             os.unlink(tmp)
         raise
 
 
-def _check_job_reads(job_input, out: Path):
+def _check_job_reads(job_input, out: Path, section: Optional[int]) -> Optional[int]:
+    # the number of the &RASSCF section that reads the output file. With several sections it is the one, and the only
+    # one, whose FileOrb is that file: another section with other spaces would read the same orbitals by position.
+    # This holds also when the caller names the section. A FileOrb of another section that the module cannot follow
+    # (a relative path, a variable) is taken for another file only if its last component has another name; $Project
+    # can stand for anything, so $Project.X counts as another file only if the output does not end in .X
+    if section is not None and (isinstance(section, bool) or not isinstance(section, int)):
+        raise Start_Orbital_Error(f"{_name(job_input)}: job_section {section!r}: a whole number, counted from 0")
+    if re.match(r"(RUN|ONE|NAT|ORB)\d+$", out.name) and any(x.startswith(">") for x in _input_lines(job_input)):
+        raise Start_Orbital_Error(f"the start file must not be called {out.name}: >>COPY and >>RM lines for &GENANO write and remove such names")
+    count = len(_rasscf_blocks(job_input))
+    if count == 1:
+        _section_reads(job_input, out, section)
+        return section
+    found = []
+    why   = []
+    for k in range(count):
+        block, keys = _rasscf(job_input, k)
+        if "FILE" not in keys:
+            why.append(f"section {k + 1} has no FileOrb")
+            continue
+        try:
+            path = _file_orb(block, keys, job_input)
+        except Start_Orbital_Error as e:
+            last = _value(block, keys["FILE"][0], job_input).strip().strip("\"'").split("/")[-1]
+            tail = _PROJECT_FILE.match(last)
+            if last == out.name or (tail is not None and out.name.endswith(tail.group(1))) or ("$" in last and tail is None):
+                raise Start_Orbital_Error(f"&RASSCF section {k + 1} could read the start file too: {e}") from e
+            why.append(f"section {k + 1}: {e}")
+            continue
+        _path_fits(path, job_input, k)
+        if Path(path).resolve() == out.resolve():
+            found.append(k)
+        else:
+            why.append(f"section {k + 1} reads {path}")
+    if len(found) != 1:
+        raise Start_Orbital_Error(
+            f"{_name(job_input)}: {len(found)} of the {count} &RASSCF sections read the start file {out}, one must: "
+            + ("; ".join(why) if not found else f"sections {[k + 1 for k in found]}")
+        )
+    if section is not None and section != found[0]:
+        raise Start_Orbital_Error(
+            f"{_name(job_input)}: job_section {section} (counted from 0) asked for, but section {found[0]} reads the start file {out}"
+        )
+    return found[0]
+
+
+def _section_reads(job_input, out: Path, section: Optional[int]):
     # the contract (THEORY.md, Supported inputs): &RASSCF reads FileOrb, whose value is one path, absolute or
     # '$CurrDir/...' with $CurrDir the folder of the job input file (the pipeline runs every job from its own
     # folder), and that path resolved must be the output file resolved. A relative path, another variable, quotes
     # or blanks raise: Molcas resolves a relative name in its work directory, which the module cannot see.
     # Version 5 compared the last path component only and accepted LUMORB
-    block, keys = _rasscf(job_input)
+    block, keys = _rasscf(job_input, section)
     name        = _name(job_input)
     if "FILE" not in keys:
         raise Start_Orbital_Error(f"{name}: &RASSCF has no FileOrb, so RASSCF would not start from {out}; {FAMILY}")
+    path = _file_orb(block, keys, job_input)
+    _path_fits(path, job_input)
+    if Path(path).resolve() != out.resolve():
+        value = _value(block, keys["FILE"][0], job_input).strip()
+        raise Start_Orbital_Error(f"{name}: &RASSCF reads FileOrb '{value}' = {Path(path).resolve()}, not the file "
+                                  f"being written ({out.resolve()})")
+
+
+def _csf_count(n_el: int, spin2: int, n_act: List[int], sym: int) -> int:
+    # the number of configuration state functions of a complete active space: determinants with M = S minus those with
+    # M = S + 1, of the right symmetry. Without symmetry one irrep, with Ci two (sym 0 = gerade)
+    n_g = n_act[0]
+    n_u = n_act[1] if len(n_act) > 1 else 0
+
+    def determinants(two_m):
+        n_up, n_down = (n_el + two_m) // 2, (n_el - two_m) // 2
+        if n_down < 0:
+            return 0
+        total = 0
+        for i in range(n_up + 1):
+            for j in range(n_down + 1):
+                if len(n_act) == 1 or (i + j) % 2 == sym:
+                    total += comb(n_u, i) * comb(n_g, n_up - i) * comb(n_u, j) * comb(n_g, n_down - j)
+        return total
+
+    return determinants(spin2) - determinants(spin2 + 2)
+
+
+def _file_orb(block, keys, job_input) -> str:
+    # the path as Molcas gets it, $CurrDir filled in
+    name  = _name(job_input)
     value = _value(block, keys["FILE"][0], job_input).strip()
     if len(value.split()) != 1 or '"' in value or "'" in value:
         raise Start_Orbital_Error(f"{name}: FileOrb '{value}': one path without blanks or quotes is supported")
@@ -1995,6 +2808,12 @@ def _check_job_reads(job_input, out: Path):
             f"{name}: FileOrb '{value}' is a relative path, which Molcas resolves in its work directory; write "
             f"'$CurrDir/{value}' or an absolute path"
         )
-    if Path(path).resolve() != out.resolve():
-        raise Start_Orbital_Error(f"{name}: &RASSCF reads FileOrb '{value}' = {Path(path).resolve()}, not the file "
-                                  f"being written ({out.resolve()})")
+    return path
+
+
+def _path_fits(path: str, job_input, k: Optional[int] = None):
+    if len(path) > PATH_LENGTH:
+        raise Start_Orbital_Error(
+            f"{_name(job_input)}: {'&RASSCF section ' + str(k + 1) if k is not None else '&RASSCF'} reads '{path}', {len(path)} characters; "
+            f"Molcas keeps the first {PATH_LENGTH}, which may be another file"
+        )

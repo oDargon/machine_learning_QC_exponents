@@ -8,6 +8,7 @@ from numpy import log
 from ..exponent_handler import Exponent_Set
 from ..objectives import Ground_Energy_Objective
 from ..job_manager import Job_Manager_Config
+from ..molcas_handler import check_projectorb, stage_projectorb_reference
 from ..common import Executor_Type, L_LABELS, CHEMICAL_ACCURACY
 from ..cbs_engine import _cbs_fit
 from .target import read_results
@@ -28,6 +29,9 @@ class Inverse_Target_Config:
     total_cores:   int = 1        # max MOLCAS jobs run concurrently
     cbs_min_points: int = 3        # smallest tail window used when gauging the E_inf band
     noise_floor: float | None = None   # Eh, weights the CBS fit (see cbs_engine._cbs_fit). None: plain fit
+
+    # as Sweep_Config.projectorb_reference; use the sweep's own reference, so the energies compare
+    projectorb_reference: str = ""
 
 
 def equivalent_n(e, e_inf, A, b):
@@ -88,11 +92,13 @@ def run_inverse_target(cfg: Inverse_Target_Config) -> Path:
         cmp_exps.append(Exponent_Set.from_file(stage(src, STAGE_EXPO)))
         cmp_names.append(src.stem)
 
+    projectorb = stage_projectorb_reference(cfg.projectorb_reference, SUBMIT_DIR, START_DIR)
     job_cfg = Job_Manager_Config(
         executor_type      = Executor_Type.LOCAL_BASH,
         execution_script   = run_scr,
         extraction_script  = extract_scr,
         overwrite_existing = True,
+        projectorb         = projectorb,
     )
     energy_objective = Ground_Energy_Objective(template_cont, job_cfg)
 
@@ -135,6 +141,12 @@ def run_inverse_target(cfg: Inverse_Target_Config) -> Path:
             "best":    pts[-1],               # (N, E, a0, a1) at the largest sampled N
         }
 
+    if projectorb is not None:
+        # one shell free, the others as in the backdrop. A refusal here is a wrong reference, template or backdrop; a
+        # compared basis that cannot hold the orbitals only fails its own job
+        for s in sorted(fits):
+            check_projectorb(projectorb, template_cont, base, WORK_DIR / "projectorb_check", free=(s,))
+
     # ─── one batch: A with shell s taken from B, for every (B, s) ──────────────
 
     jobs    = []   # (basis_idx, shell)
@@ -173,7 +185,8 @@ def run_inverse_target(cfg: Inverse_Target_Config) -> Path:
         out("=" * 72)
         out(f"{cmp_names[i]}   primitives {other.lengths}")
         out("=" * 72)
-        total = 0.0
+        total  = 0.0
+        failed = []
         for s in sorted(fits):
             if (i, s) not in swaps:
                 continue
@@ -185,6 +198,7 @@ def run_inverse_target(cfg: Inverse_Target_Config) -> Path:
                 f"   b = {f['b']:.3f}   r2 = {f['r2']:.5f}   sweep N {f['ns'][0]}..{f['ns'][-1]}")
             if e >= 1e6:
                 out(f"   {n_b2} primitives:  FAILED")
+                failed.append(s)
                 rows.append([cmp_names[i], s, f["l"], n_b2, "FAILED", f"{f['e_inf']:.10f}", "", "", "", "", "", ""])
                 continue
 
@@ -215,7 +229,8 @@ def run_inverse_target(cfg: Inverse_Target_Config) -> Path:
             out(f"   [skip] {skipped[i][k]}")
         out("")
         out(f"sum of per-shell distances (additive estimate): {total * 1e6:+.1f} uEh   "
-            f"({total / CHEMICAL_ACCURACY:.3f} x chem. acc.)")
+            f"({total / CHEMICAL_ACCURACY:.3f} x chem. acc.)"
+            + (f"   INCOMPLETE: shell(s) {failed} failed and are not in the sum" if failed else ""))
 
     csv_path = OUT_DIR / "inverse_target.csv"
     with open(csv_path, "w", newline="") as fcsv:

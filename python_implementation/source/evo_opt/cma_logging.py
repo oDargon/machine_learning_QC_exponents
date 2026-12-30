@@ -42,7 +42,7 @@ class FixedCountLogger:
     def _write_header(self) -> None:
         if self._codec is not None:
             self._log_f.write(
-                f"[Tempering] type=polynomial  M={self._codec.m}  N={self._codec.n}"
+                f"[Tempering] type={self._codec.name}  M={self._codec.m}  N={self._codec.n}"
                 f"  shell={self._active_shell}\n"
             )
             self._log_f.flush()

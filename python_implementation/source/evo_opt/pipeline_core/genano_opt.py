@@ -11,6 +11,7 @@ from numpy import array, exp, zeros, float64, nan, sqrt
 from ..exponent_handler import Exponent_Set
 from ..job_manager import Job_Manager, Job_Manager_Config
 from ..common import Executor_Type, L_LABELS
+from ..molcas_handler import PROJECTORB_START, check_projectorb
 from ..cma_shell_opt import _Randn, _last5_converged
 from ..genano_objectives import contraction_loss
 
@@ -51,6 +52,10 @@ class GenANO_Config:
     max_generations:  int   = 30
     stop_tol:         float = 1e-5    # stop once the last 5 generation bests agree to this
 
+    # True: every scoring job starts from its own state's orbitals on the primitive basis, projected onto the
+    # contraction (ProjectOrb). Every input must then also copy its $Project.RasOrb to $CurrDir/ORB001
+    projectorb:  bool       = False
+
     total_cores: int        = 1       # max MOLCAS jobs run concurrently
     seed:        int | None = None
 
@@ -74,6 +79,40 @@ def _seward_block(text):
             if s.startswith("END OF INPUT"):
                 break
     return "\n".join(out)
+
+
+def _projected_input(text, label):
+    # the same input started from the projected orbitals: &GUESSORB and LumOrb go, FileOrb comes (or replaces the
+    # one that reads GUESSORB's own file). Everything else must stay: E_contr is compared with E_prim of this input
+    lines  = text.splitlines()
+    out    = []
+    module = ""
+    skip   = -1
+    for i in range(len(lines)):
+        if i <= skip:
+            continue
+        s = lines[i].strip().upper()
+        if s.startswith("&"):
+            module = s[1:].split()[0]
+        elif s.startswith(">"):
+            module = ""
+        if module in ("GUESSORB", "RASSCF") and s.startswith(("&", "LUMO", "FILE")) and ";" in s:
+            raise SystemExit(f"genano_opt: projectorb rewrites '{lines[i].strip()}' in the input of '{label}'; put each keyword on its own line")
+        if module == "GUESSORB" or (module == "RASSCF" and s.startswith("LUMO")):
+            continue
+        if module == "RASSCF" and s.startswith("FILE"):
+            skip = i if "=" in s else i + 1
+            name  = r"(\$\{?WorkDir\}?/)?\$\{?Project\}?\.GssOrb"
+            whole = (rf"\s*FILE\w*\s*=\s*{name}\s*" if "=" in s else rf"\s*{name}\s*")
+            if "GUESSORB" not in _modules(text) or skip >= len(lines) or not re.fullmatch(whole, lines[skip], re.IGNORECASE):
+                raise SystemExit(f"genano_opt: the input of '{label}' reads another FileOrb than GUESSORB's, or has more on that line; projectorb needs one that starts from &GUESSORB")
+            continue
+        out.append(lines[i])
+        if s.startswith("&RASSCF"):
+            out += ["FileOrb", f" $CurrDir/{PROJECTORB_START}"]
+    if _modules(text).count("RASSCF") != 1:
+        raise SystemExit(f"genano_opt: projectorb needs exactly one &RASSCF in the input of '{label}'")
+    return "\n".join(out) + "\n"
 
 
 def _parse_occupations(log_path, counts):
@@ -111,6 +150,7 @@ def run_genano_opt(cfg: GenANO_Config) -> Path:
 
     labels  = []
     templ   = []
+    score   = []   # the input of the scoring jobs: templ, or templ started from the projected orbitals
     sewards = []
     for k in range(n_states):
         spec  = cfg.inputs[k]
@@ -126,6 +166,11 @@ def run_genano_opt(cfg: GenANO_Config) -> Path:
         path.write_text(text)
         labels.append(label)
         templ.append(path)
+        score.append(path)
+        if cfg.projectorb:
+            (START_DIR / "projected").mkdir(exist_ok=True)
+            score[k] = START_DIR / "projected" / f"{label}.inp"
+            score[k].write_text(_projected_input(text, label))
         sewards.append(_seward_block(text))
 
     for k in range(1, n_states):
@@ -155,10 +200,10 @@ def run_genano_opt(cfg: GenANO_Config) -> Path:
     genano_cfg = replace(energy_cfg, extraction_script=genano_scr)
 
     def run_jobs(job_cfg, jobs, group_dir):
-        # jobs: (Exponent_Set, template, name); returns the Molcas_Jobs, energy FAIL_ENERGY on failure
+        # jobs: (Exponent_Set, template, name[, ProjectOrb reference]); returns the Molcas_Jobs, energy FAIL_ENERGY on failure
         manager = Job_Manager.from_config(replace(job_cfg, group_dir_path=group_dir))
         for i in range(len(jobs)):
-            manager.add_job(jobs[i][0], jobs[i][1], name=jobs[i][2])
+            manager.add_job(jobs[i][0], jobs[i][1], name=jobs[i][2], projectorb=jobs[i][3] if len(jobs[i]) > 3 else None)
         manager.run_all_jobs(cfg.total_cores)
         manager.collect_successful_results()
         for i in range(len(manager.jobs)):
@@ -172,12 +217,13 @@ def run_genano_opt(cfg: GenANO_Config) -> Path:
     wf_jobs = run_jobs(energy_cfg, [(prim.copy(no_energy=True), templ[k], labels[k]) for k in range(n_states)], WORK_DIR / "wf_jobs")
     E_prim  = {}
     n_nat   = []   # sets (NAT files) per state
+    refs    = [None] * n_states   # ProjectOrb reference folder per state
     for k in range(n_states):
         E_prim[labels[k]] = float(wf_jobs[k].exponent_set.energy)
         job_dir = wf_jobs[k].job_dir
         if E_prim[labels[k]] >= FAIL_ENERGY:
             raise SystemExit(f"genano_opt: the primitive-basis run of '{labels[k]}' failed, see {job_dir}")
-        missing = [f for f in ("RUN001", "ONE001", "NAT001") if not (job_dir / f).exists()]
+        missing = [f for f in ("RUN001", "ONE001", "NAT001") + (("ORB001",) if cfg.projectorb else ()) if not (job_dir / f).exists()]
         if missing:
             raise SystemExit(f"genano_opt: '{labels[k]}' wrote no {', '.join(missing)} to {job_dir}; "
                              f"its input must >>COPY them to $CurrDir (see GENANO_OPT_SPEC.txt)")
@@ -192,6 +238,12 @@ def run_genano_opt(cfg: GenANO_Config) -> Path:
         for f in sorted(job_dir.iterdir()):
             if re.fullmatch(r"(RUN|ONE|NAT)\d{3}", f.name):
                 shutil.copy(f, dst / f.name)
+        if cfg.projectorb:
+            refs[k] = START_DIR / "projected" / f"{labels[k]}_reference"
+            refs[k].mkdir(exist_ok=True)
+            shutil.copy(wf_jobs[k].input_file, refs[k] / "j.inp")
+            shutil.copy(job_dir / "ORB001", refs[k] / "j.RasOrb")
+            check_projectorb(refs[k], score[k], prim, WORK_DIR / "projectorb_check")
         n_nat.append(n)
         print(f"  {labels[k]:>12}: E = {E_prim[labels[k]]:.10f}   ({n} set{'s' if n > 1 else ''})", flush=True)
 
@@ -247,7 +299,7 @@ def run_genano_opt(cfg: GenANO_Config) -> Path:
             c = prim.copy(no_energy=True)
             c.change_contraction(contractions[i])
             for k in range(n_states):
-                jobs.append((c.copy(no_energy=True), templ[k], f"c{i}_{labels[k]}"))
+                jobs.append((c.copy(no_energy=True), score[k], f"c{i}_{labels[k]}", refs[k]))
                 owner.append((i, k))
         done = run_jobs(energy_cfg, jobs, batch_dir / "score") if jobs else []
         E    = [{} for i in range(len(contractions))]

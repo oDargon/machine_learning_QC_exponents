@@ -1,12 +1,13 @@
 from copy import deepcopy
 from pathlib import Path
 from threading import Thread, Lock, Event
-from numpy import exp, log, sqrt, outer, float64, ndarray, array, array_equal, inf, nan
+from numpy import argsort, exp, log, sqrt, outer, float64, ndarray, array, array_equal, inf, nan
 from numpy.linalg import eigvalsh
 from numpy.random import default_rng, RandomState
 from .exponent_handler import Exponent_Set
 from .objectives import Objective
 from .cma_logging import FixedCountLogger
+from .shell_model import Shell_Model
 from .tempering import from_registry, Tempering_Codec
 import shutil
 import time
@@ -14,6 +15,9 @@ import cma
 
 
 LIN_DEP_ENERGY = 2e6   # recorded instead of running MOLCAS on a linearly dependent shell (1e6 = MOLCAS failure)
+FAILED         = 1e5   # energies above this are failed or refused jobs
+MANY_FAILED    = 1 / 3 # more failed jobs than this at the end of a run: it probably ended beside a failing region, not in a minimum
+MAX_SHIFT      = 6.0   # an exponent may leave the range of its shell's start by a factor exp(MAX_SHIFT) = 400
 
 
 def shell_overlap_min_eig(exponents, l: int) -> float:
@@ -24,6 +28,16 @@ def shell_overlap_min_eig(exponents, l: int) -> float:
         return 1.0
     S = (2.0 * sqrt(outer(a, a)) / (a[:, None] + a[None, :])) ** (l + 1.5)
     return float(eigvalsh(S)[0])
+
+
+def shell_refused(exponents, l: int, start, lin_dep_tol: float) -> bool:
+    """True if a shell should not be sent to MOLCAS: linearly dependent, or with exponents far outside the range it started from.
+    The energy hardly changes once a function is useless, so without a limit the search can drift there and never come back."""
+    a = array(exponents, dtype=float64)
+    s = array(start, dtype=float64)
+    if not (a.min() > s.min() * exp(-MAX_SHIFT) and a.max() < s.max() * exp(MAX_SHIFT)):    # also true for nan
+        return True
+    return shell_overlap_min_eig(a, l) < lin_dep_tol
 
 
 class _Randn:
@@ -40,8 +54,10 @@ class _Randn:
 
 def _last5_converged(recent_best_energies: list, tol: float = 1e-6) -> bool:
     """Simple early-stop test: the last 5 generation-best energies all agree to
-    within `tol`. Only fires once 5 have accumulated."""
-    return len(recent_best_energies) == 5 and (max(recent_best_energies) - min(recent_best_energies)) <= tol
+    within `tol`. Only fires once 5 have accumulated. Generations in which every
+    job failed carry the same sentinel energy, so they must never count as agreement."""
+    return (len(recent_best_energies) == 5 and max(recent_best_energies) < 1e6
+            and (max(recent_best_energies) - min(recent_best_energies)) <= tol)
 
 
 class _ScalarES:
@@ -81,9 +97,12 @@ class Shell_Optimization:
         contract_frozen_shells: bool  = False,
         use_tempering: bool           = False,
         n_tempering_params: int       = 6,
+        tempering_generator: str      = "polynomial",
         seed: int | None              = None,
         resume_state: dict | None     = None,
         lin_dep_tol: float            = 0.0,
+        preselect: int                = 0,
+        settled_tol: float            = 0.0,
     ) -> None:
         self._start_exp              = start_exp
         self._start_energy           = start_energy
@@ -101,24 +120,34 @@ class Shell_Optimization:
         self._contract_frozen_shells = contract_frozen_shells
         self._use_tempering          = use_tempering
         self._n_tempering_params     = n_tempering_params
+        self._tempering_generator    = tempering_generator
         self._seed                   = seed
         self._resume_state           = resume_state
         self._lin_dep_tol            = lin_dep_tol
+        self._preselect              = preselect
+        self._settled_tol            = settled_tol
 
         self._lock        = Lock()
         self._stop_event  = Event()
         self._pause_event = Event()
         self._pause_event.set()
+        self._eval_event  = Event()
 
         self._best_exp       = None
         self._best_energy    = None
         self._generation     = -1
+        self._resting        = False  # waiting for the other shells, see settled_tol
+        self._jobs           = 0      # jobs really run, refused candidates not counted
+        self._jobs_snapshot  = 0      # the same after the last finished generation
+        self._fail_shares    = []     # share of failed or refused candidates in each generation
+        self._gains          = []     # what the model expected to be left (Eh) after each generation; None = too few points
         self._sigma_snapshot = None
         self._mean_snapshot  = None
         self._history        = []   # per-generation trajectory records (see history property)
         self._resume_snapshot = None
 
-        self._pending_root_exp = None
+        self._pending_root_exp    = None
+        self._pending_root_energy = None
 
         self._thread    = None
         self._exception = None
@@ -137,6 +166,29 @@ class Shell_Optimization:
     def generation(self) -> int:
         with self._lock:
             return self._generation
+
+    @property
+    def jobs_run(self) -> int:
+        """Jobs of the finished generations."""
+        with self._lock:
+            return self._jobs_snapshot
+
+    @property
+    def is_resting(self) -> bool:
+        """True while a settled shell waits for global_eval_done()."""
+        with self._lock:
+            return self._resting
+
+    @property
+    def recent_failures(self) -> float:
+        """Share of failed or refused candidates in the last three generations."""
+        with self._lock:
+            last = self._fail_shares[-3:]
+            return sum(last) / len(last) if last else 0.0
+
+    def global_eval_done(self) -> None:
+        """Wakes a resting shell. Whoever runs shells with settled_tol has to call this, or they rest forever."""
+        self._eval_event.set()
 
     @property
     def sigma(self) -> float | None:
@@ -186,6 +238,7 @@ class Shell_Optimization:
     def stop(self, wait: bool = True) -> None:
         self._stop_event.set()
         self._pause_event.set()
+        self._eval_event.set()
         if wait and self._thread is not None:
             self._thread.join()
 
@@ -236,24 +289,54 @@ class Shell_Optimization:
         return state["es"]
 
     def _evaluate(self, exp_objects: list, batch_dir: Path, threads: int) -> list:
-        # a linearly dependent active shell is not sent to MOLCAS: CASPT2 on it is noise that can
+        # a linearly dependent (or runaway) active shell is not sent to MOLCAS: CASPT2 on it is noise that can
         # come out far too low (it is not an upper bound) and it can hang MOLCAS' Gram-Schmidt
         results = list(exp_objects)
         run_idx = []
         for i in range(len(exp_objects)):
-            if shell_overlap_min_eig(exp_objects[i].exponents[self._active_shell], self._active_shell) < self._lin_dep_tol:
+            if shell_refused(exp_objects[i].exponents[self._active_shell], self._active_shell, self._start_exp.exponents[self._active_shell], self._lin_dep_tol):
                 exp_objects[i].assign_results(energy=LIN_DEP_ENERGY)
             else:
                 run_idx.append(i)
         if run_idx:
             ran = self._objective.evaluate_batch([exp_objects[i] for i in run_idx], work_dir=batch_dir, threads=threads)
+            self._jobs += len(run_idx)
             for k in range(len(run_idx)):
                 results[run_idx[k]] = ran[k]
         return results
 
-    def update_root_exponent(self, new_exp: Exponent_Set) -> None:
+    def update_root_exponent(self, new_exp: Exponent_Set, energy: float | None = None) -> None:
+        """`energy`: the energy of new_exp in this shell's own objective, if known (only used by preselect)."""
         with self._lock:
-            self._pending_root_exp = new_exp
+            self._pending_root_exp    = new_exp
+            self._pending_root_energy = energy
+
+    @staticmethod
+    def _choose(es, size: int, preselect: int, model: Shell_Model, points: list, energies: list, failed: list) -> list:
+        """One generation: `size` of preselect * size draws, the lowest according to the model, and the model's minimum.
+        While there are fewer points than coefficients half of the generation is taken as drawn."""
+        if len(points) < model.dim + 3:
+            return es.ask()
+        draws = es.ask(preselect * size)
+        model.fit(points, energies, es.stds)
+
+        def near_failure(p) -> bool:
+            # the nearest earlier job of this shell, in units of the present spread, was a failed one
+            if not failed:
+                return False
+            d = lambda q: (((array(q) - p) / model.spread) ** 2).sum(axis=1).min()
+            return d(failed) < d(points)
+
+        value = model.value(draws)
+        order = argsort([value[i] + (1e12 if near_failure(draws[i]) else 0.0) for i in range(len(draws))])
+        n     = size - 1 if len(points) >= model.coefficients else size // 2
+        taken = [int(i) for i in order[:n]]
+        rest  = [i for i in range(len(draws)) if i not in taken]
+        low   = model.minimum(3.0)
+        for _ in range(4):
+            if near_failure(low):
+                low = 0.5 * (low + model.center)
+        return [draws[i] for i in taken + rest[:size - 1 - n]] + [low]
 
     def _same_backdrop(self, a: Exponent_Set, b: Exponent_Set) -> bool:
         if len(a.exponents) != len(b.exponents):
@@ -290,7 +373,7 @@ class Shell_Optimization:
 
             n_active = len(self._start_exp.exponents[self._active_shell])
             codec: Tempering_Codec | None = (
-                from_registry("polynomial", m=self._n_tempering_params, n=n_active)
+                from_registry(self._tempering_generator, m=self._n_tempering_params, n=n_active)
                 if self._use_tempering else None
             )
 
@@ -313,6 +396,7 @@ class Shell_Optimization:
                 d_sigma = 1.0 + 2.0 * max(0.0, ((mu_eff - 1.0) / 2.0) ** 0.5 - 1.0) + c_sigma
                 chi1    = (2.0 / 3.141592653589793) ** 0.5              # E|N(0,1)|
                 p_sigma = 0.0                                           # scalar evolution path
+                best_x  = float(x0[0])
 
                 mean_1d              = float(x0[0])
                 sigma_1d             = max(1.0, float(self._sigma))
@@ -370,17 +454,22 @@ class Shell_Optimization:
                     best_idx = int(order[0])
                     best_e   = energies[best_idx]
 
-                    # CSA: recombine the mu best steps (in z-space), accumulate the
-                    # evolution path, then scale sigma by how the path length compares to a
-                    # random walk's — long correlated path grows it, short zig-zag shrinks it.
-                    z_w      = float((w * z[order[:n_mu]]).sum())
-                    mean_1d  = mean_1d + sigma_1d * z_w
-                    p_sigma  = (1.0 - c_sigma) * p_sigma + (c_sigma * (2.0 - c_sigma) * mu_eff) ** 0.5 * z_w
-                    sigma_1d = max(1e-10, sigma_1d * float(exp((c_sigma / d_sigma) * (abs(p_sigma) / chi1 - 1.0))))
+                    if best_e < FAILED:
+                        # CSA: recombine the mu best steps (in z-space), accumulate the
+                        # evolution path, then scale sigma by how the path length compares to a
+                        # random walk's — long correlated path grows it, short zig-zag shrinks it.
+                        z_w      = float((w * z[order[:n_mu]]).sum())
+                        mean_1d  = mean_1d + sigma_1d * z_w
+                        p_sigma  = (1.0 - c_sigma) * p_sigma + (c_sigma * (2.0 - c_sigma) * mu_eff) ** 0.5 * z_w
+                        sigma_1d = max(1e-10, sigma_1d * float(exp((c_sigma / d_sigma) * (abs(p_sigma) / chi1 - 1.0))))
+                    else:
+                        # nothing to learn from: back to the best point with a smaller step
+                        mean_1d, sigma_1d, p_sigma = best_x, max(0.5 * sigma_1d, 0.1), 0.0
 
-                    if best_e < best_energy_overall:
+                    if best_e < best_energy_overall and best_e < FAILED:
                         best_energy_overall = best_e
                         best_exp_overall    = results[best_idx].copy(no_energy=True)
+                        best_x              = float(offspring[best_idx])
 
                     best_exp_gen = results[best_idx].copy(no_energy=True)
                     best_exp_gen.save(best_dir, f"gen_{gen:03d}")
@@ -393,6 +482,8 @@ class Shell_Optimization:
                         self._best_exp       = best_exp_overall
                         self._best_energy    = best_energy_overall
                         self._generation     = gen
+                        self._jobs_snapshot  = self._jobs
+                        self._fail_shares.append(sum(r.energy > FAILED for r in results) / len(results))
                         self._sigma_snapshot  = sigma_1d
                         self._mean_snapshot   = array([mean_1d])
                         self._resume_snapshot = {"kind": "1d", "mean": mean_1d,
@@ -421,10 +512,11 @@ class Shell_Optimization:
             # ── N-D: CMA-ES ──────────────────────────────────────────────────────
             es = self._resume_es(len(x0)) if self._resume_state is not None else None
             resumed = es is not None
+            randn   = _Randn(self._seed)
 
             if es is None:
                 # seed=nan: cma leaves the global generator alone and doesn't warn that seed is unused
-                cma_opts = {'popsize': self._generation_size, 'randn': _Randn(self._seed), 'seed': nan}
+                cma_opts = {'popsize': self._generation_size, 'randn': randn, 'seed': nan}
                 es       = cma.CMAEvolutionStrategy(x0, self._sigma, cma_opts)
 
             if not resumed and self._cma_state is not None:
@@ -444,6 +536,20 @@ class Shell_Optimization:
             recent_best_energies = []
             root_exp             = self._start_exp.copy(no_energy=True)
 
+            # preselect: every job of this shell so far, with the energies referred to the first backdrop
+            model         = Shell_Model(len(x0)) if self._preselect > 1 else None
+            start_shell   = array(self._start_exp.exponents[self._active_shell], dtype=float64)
+            fitted        = codec.decode(array(x0, dtype=float64)) if codec else start_shell
+            # the start only counts as a point of the model if the parameters describe it exactly
+            exact         = self._start_energy < FAILED and len(fitted) == len(start_shell) and abs(log(array(fitted)) - log(start_shell)).max() < 1e-6
+            past_points   = [array(x0, dtype=float64)] if exact else []
+            past_shells   = [start_shell] if exact else []
+            past_energies = [float(self._start_energy)] if exact else []
+            offset        = 0.0
+            past_failed   = []
+            rests         = 0
+            best_x        = array(x0, dtype=float64)
+
             for gen in range(self._max_generations):
                 batch_dir = work_dir / f"batch_{gen}"
 
@@ -454,16 +560,49 @@ class Shell_Optimization:
                     break
 
                 with self._lock:
-                    pending_root           = self._pending_root_exp
-                    self._pending_root_exp = None
+                    pending_root              = self._pending_root_exp
+                    pending_energy            = self._pending_root_energy
+                    self._pending_root_exp    = None
+                    self._pending_root_energy = None
                 if pending_root is not None:
                     # a best scored on the old backdrop is not comparable to energies on the
                     # new one, so the next generation's best becomes the new baseline
                     if not self._same_backdrop(root_exp, pending_root):
-                        best_energy_overall = inf
+                        shell = pending_root.exponents[self._active_shell]
+                        known = [past_energies[k] for k in range(len(past_shells)) if array_equal(past_shells[k], shell)]
+                        if array_equal(start_shell, shell) and self._start_energy < FAILED:
+                            known.append(float(self._start_energy))
+                        if model is not None and pending_energy is not None and known:
+                            # this shell's part of the new root was a candidate before: its two energies give the shift
+                            # of all energies by the new backdrop (to first order), so nothing has to be forgotten
+                            shift                = float(pending_energy) - known[0] - offset
+                            offset              += shift
+                            best_energy_overall += shift
+                        else:
+                            best_energy_overall = inf
+                            if model is not None:
+                                past_points, past_shells, past_energies, past_failed = [], [], [], []
+                                offset = 0.0
+                                with self._lock:
+                                    self._gains.append(None)
                     root_exp = pending_root.copy(no_energy=True)
 
-                population  = es.ask()
+                last = self._gains[-2:]
+                if self._settled_tol and rests < 3 and len(last) == 2 and None not in last and max(last) < self._settled_tol:
+                    # the model expects nothing more from this shell: no jobs until the others have moved
+                    rests += 1
+                    self._eval_event.clear()
+                    with self._lock:
+                        self._generation = gen
+                        self._resting    = True
+                    while not self._eval_event.wait(0.5) and not self._stop_event.is_set():
+                        pass
+                    with self._lock:
+                        self._resting    = False
+                    continue
+                rests = 0
+
+                population  = es.ask() if model is None else self._choose(es, self._generation_size, self._preselect, model, past_points, past_energies, past_failed)
                 exp_objects = []
                 for i in range(len(population)):
                     vec     = population[i]
@@ -487,14 +626,43 @@ class Shell_Optimization:
                 if len(recent_best_energies) > 5:
                     recent_best_energies.pop(0)
 
-                if best_energy < best_energy_overall:
+                if best_energy < best_energy_overall and best_energy < FAILED:
                     best_energy_overall = best_energy
                     best_exp_overall    = results[best_idx].copy(no_energy=True)
+                    best_x              = array(population[best_idx], dtype=float64)
 
                 best_exp_gen = results[best_idx].copy(no_energy=True)
                 best_exp_gen.save(best_dir, f"gen_{gen:03d}")
 
-                es.tell(population, energies)
+                # failed jobs all carry the same energy: rank them by their distance to the best point, so that CMA moves away from
+                # the failing region and not into it
+                ranks = array(energies)
+                for i in range(len(population)):
+                    if energies[i] > FAILED:
+                        ranks[i] = 1e6 * (1.0 + float((((array(population[i]) - best_x) / array(es.stds)) ** 2).sum()) ** 0.5)
+                if best_energy < FAILED:
+                    es.tell(population, ranks)
+                else:
+                    # steps too long: again from the best point with half the step
+                    step = max(0.5 * float(es.sigma), 0.1 * self._sigma)
+                    print(f"  shell {self._active_shell}: every job failed, back to the best point with sigma {step:.2g}")
+                    es   = cma.CMAEvolutionStrategy(best_x, step, {'popsize': self._generation_size, 'randn': randn, 'seed': nan})
+                if model is not None:
+                    for i in range(len(population)):
+                        if energies[i] < FAILED:
+                            past_points.append(array(population[i], dtype=float64))
+                            past_shells.append(array(results[i].exponents[self._active_shell], dtype=float64))
+                            past_energies.append(float(energies[i]) - offset)
+                        else:
+                            past_failed.append(array(population[i], dtype=float64))
+
+                if model is not None:
+                    gain = None
+                    if len(past_points) >= 2 * model.coefficients:
+                        model.fit(past_points, past_energies, es.stds)
+                        gain = 1e-6 * model.gain(3.0)
+                    with self._lock:
+                        self._gains.append(gain)
 
                 logger.log_generation(gen, es.countevals, time.time() - t0, float(best_energy), float(best_energy_overall), es, best_exp_gen)
 
@@ -507,6 +675,8 @@ class Shell_Optimization:
                     self._best_exp       = best_exp_overall
                     self._best_energy    = best_energy_overall
                     self._generation     = gen
+                    self._jobs_snapshot  = self._jobs
+                    self._fail_shares.append(sum(e > FAILED for e in energies) / len(energies))
                     self._sigma_snapshot  = es.sigma
                     self._mean_snapshot   = es.mean.copy()
                     self._resume_snapshot = {"kind": "nd", "dim": len(x0), "es": es}

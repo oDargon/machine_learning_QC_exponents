@@ -104,12 +104,7 @@ class Job_Manager:
         self.cleanup_remote         = cleanup_remote
         self.projectorb             = Path(projectorb).resolve() if projectorb is not None else None
 
-        if self.projectorb is not None:
-            for name in ("j.inp", "j.RasOrb"):
-                if not (self.projectorb / name).is_file():
-                    raise FileNotFoundError(f"ProjectOrb reference: {self.projectorb / name} not found")
-            if executor_type in REMOTE_EXECUTORS:
-                raise ValueError("ProjectOrb is not supported with remote executors")
+        self._validate_projectorb(self.projectorb)
 
         self._validate_remote_settings()
 
@@ -150,6 +145,15 @@ class Job_Manager:
         except KeyError:
             raise ValueError(f"Unsupported executor type: {executor_type}")
 
+    def _validate_projectorb(self, projectorb):
+        if projectorb is None:
+            return
+        for name in ("j.inp", "j.RasOrb"):
+            if not (projectorb / name).is_file():
+                raise FileNotFoundError(f"ProjectOrb reference: {projectorb / name} not found")
+        if self.executor_type in REMOTE_EXECUTORS:
+            raise ValueError("ProjectOrb is not supported with remote executors")
+
     def _validate_remote_settings(self):
         if self.executor_type not in REMOTE_EXECUTORS:
             return
@@ -165,7 +169,11 @@ class Job_Manager:
         if self.remote_work_root is None:
             raise ValueError("When using a remote executor, remote_work_root must be provided.")
 
-    def add_job(self, exponent_set, template_path, *, name: Optional[str] = None, this_log: bool = False, rasorbs=None):
+    def add_job(self, exponent_set, template_path, *, name: Optional[str] = None, this_log: bool = False, rasorbs=None, projectorb=None):
+
+        # projectorb: a reference for this job only, instead of the manager's
+        projectorb = Path(projectorb).resolve() if projectorb is not None else self.projectorb
+        self._validate_projectorb(projectorb)
 
         log_flag = True if (this_log or self.full_logging) else False
 
@@ -191,7 +199,7 @@ class Job_Manager:
             input_name    = job_name,
             logging       = log_flag,
             rasorbs       = rasorbs,
-            projectorb    = self.projectorb,
+            projectorb    = projectorb,
         )
 
         job.prepare_job()
